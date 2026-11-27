@@ -12,10 +12,12 @@ namespace Smaily\Connect\Integrations\WooCommerce;
 defined( 'ABSPATH' ) || exit;
 
 use Smaily\Connect\Constants;
+use Smaily\Connect\Settings\Credentials;
 use Smaily\Connect\Settings\RecEngineSettings;
 use Smaily\Connect\Settings\SetupState;
 use Smaily\Connect\Smaily\AutomationMarker;
 use Smaily\Connect\Smaily\CartFlusher;
+use Smaily\Connect\Smaily\ContactAccount;
 use Smaily\Connect\Smaily\ContactAudience;
 use Smaily\Connect\Smaily\ContactReconciler;
 use Smaily\Connect\Smaily\ContactSyncMode;
@@ -545,12 +547,17 @@ class HookHandler {
 			return;
 		}
 
+		// The marker sends no language; the account is the order's language's,
+		// where contact sync keeps the buyer (CON-446).
 		$this->maybe_enqueue(
 			self::EVENT_CONTACT_SYNC,
 			'order:' . $order->get_id() . ':cart-purchase',
-			array(
-				'email'  => $reminded,
-				'fields' => AutomationMarker::purchase_stamp(),
+			self::with_account(
+				array(
+					'email'  => $reminded,
+					'fields' => AutomationMarker::purchase_stamp(),
+				),
+				$this->detect_language_for_order( $order )
 			)
 		);
 	}
@@ -631,14 +638,21 @@ class HookHandler {
 	 * audience says so (F3-48 F1 — the guest / checkout-opt-in path the account
 	 * hooks don't cover). Registered customers in consent / legitimate interest
 	 * are handled by the account hooks; checkout-only routes everyone here.
+	 *
+	 * A ticked box is sent as subscribed in every mode. Under legitimate
+	 * interest that includes a registered buyer: the account hooks send that
+	 * contact without a status, so without this row a shopper who unsubscribed
+	 * earlier would stay unsubscribed despite the tick (CON-442).
 	 */
 	private function sync_order_contact( \WC_Order $order, bool $opted_in ): void {
 		if ( $this->gate_closed() || ! ContactSyncMode::sync_enabled() ) {
 			return;
 		}
 
-		$customer_id = (int) $order->get_customer_id();
-		if ( ! $this->audience()->should_sync_order_email( $customer_id, $opted_in ) ) {
+		$customer_id     = (int) $order->get_customer_id();
+		$li_account_tick = $opted_in && $customer_id > 0
+			&& $this->mode()->mode() === ContactSyncMode::MODE_LEGITIMATE_INTEREST;
+		if ( ! $li_account_tick && ! $this->audience()->should_sync_order_email( $customer_id, $opted_in ) ) {
 			return;
 		}
 
@@ -650,9 +664,9 @@ class HookHandler {
 		$user    = $customer_id > 0 ? get_userdata( $customer_id ) : false;
 		$payload = $user instanceof \WP_User ? $this->build_contact_payload( $user ) : $this->build_guest_payload( $order );
 
-		// An explicit checkout opt-in subscribes (consent / checkout-only); under
-		// legitimate interest Smaily owns consent, so is_unsubscribed is omitted.
-		if ( $opted_in && $this->mode()->mode() !== ContactSyncMode::MODE_LEGITIMATE_INTEREST ) {
+		// An explicit checkout opt-in subscribes, in every mode (CON-442). An
+		// unticked box sends no status: Smaily keeps the contact's own.
+		if ( $opted_in ) {
 			$payload['is_unsubscribed'] = 0;
 		}
 
@@ -733,7 +747,30 @@ class HookHandler {
 		}
 		self::$seen[ $key ] = true;
 
+		if ( $event_type === self::EVENT_CONTACT_SYNC && ! isset( $payload[ ContactAccount::PAYLOAD_KEY ] ) ) {
+			$payload = self::with_account( $payload, isset( $payload['language'] ) ? (string) $payload['language'] : '' );
+		}
+
 		$this->queue->enqueue( $event_type, $entity_id, $payload );
+	}
+
+	/**
+	 * A contact sync records the Smaily account it goes to, so a retry goes
+	 * to the same one (CON-446): in the account-per-language mode the
+	 * account of the contact's language. The `default` account is left
+	 * unwritten — a row without the key goes there, as every row did before.
+	 *
+	 * @param array<string, mixed> $payload
+	 *
+	 * @return array<string, mixed>
+	 */
+	private static function with_account( array $payload, string $language ): array {
+		$account_key = ( new ContactAccount() )->for_language( $language );
+		if ( $account_key !== Credentials::DEFAULT_ACCOUNT_KEY ) {
+			$payload[ ContactAccount::PAYLOAD_KEY ] = $account_key;
+		}
+
+		return $payload;
 	}
 
 	/**
@@ -879,6 +916,22 @@ class HookHandler {
 		// any same-request data sync (which omits is_unsubscribed = preserve) —
 		// the per-request dedupe never swallows the consent change.
 		$this->maybe_enqueue( self::EVENT_CONTACT_SYNC, $user->ID . ':consent', $payload );
+
+		if ( $is_unsubscribed !== 1 ) {
+			return;
+		}
+
+		// An opt-out reaches every Smaily account that can keep the contact,
+		// one row each, not only the account of its language now (CON-480):
+		// a contact synced before CON-446, or whose language changed, is kept
+		// in another one too. Sent to an account that lacks the contact, it
+		// creates an unsubscribed record. An opt-in is never carried over.
+		$accounts = new ContactAccount();
+		$routed   = $accounts->for_language( isset( $payload['language'] ) ? (string) $payload['language'] : '' );
+		foreach ( $accounts->other_accounts( $routed ) as $account_key ) {
+			$payload[ ContactAccount::PAYLOAD_KEY ] = $account_key;
+			$this->maybe_enqueue( self::EVENT_CONTACT_SYNC, $user->ID . ':consent:' . $account_key, $payload );
+		}
 	}
 
 	private function detect_language_for_user( \WP_User $user ): string {
