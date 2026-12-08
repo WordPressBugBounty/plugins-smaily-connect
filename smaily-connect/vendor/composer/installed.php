@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'smaily/smaily-wordpress-plugin',
-        'pretty_version' => '3.27.0',
-        'version' => '3.27.0.0',
-        'reference' => '46f47efad89c1b41b8738de6a4e0becb773abb08',
+        'pretty_version' => '3.28.0',
+        'version' => '3.28.0.0',
+        'reference' => 'f3dee1c8c3da82d7f24d7893037cac87a4260cfe',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -11,9 +11,9 @@
     ),
     'versions' => array(
         'smaily/smaily-wordpress-plugin' => array(
-            'pretty_version' => '3.27.0',
-            'version' => '3.27.0.0',
-            'reference' => '46f47efad89c1b41b8738de6a4e0becb773abb08',
+            'pretty_version' => '3.28.0',
+            'version' => '3.28.0.0',
+            'reference' => 'f3dee1c8c3da82d7f24d7893037cac87a4260cfe',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),

@@ -12,6 +12,7 @@ namespace Smaily\Connect\Integrations\WooCommerce;
 defined( 'ABSPATH' ) || exit;
 
 use Smaily\Connect\Constants;
+use Smaily\Connect\REST\RequestThrottle;
 use Smaily\Connect\Settings\Credentials;
 use Smaily\Connect\Settings\RecEngineSettings;
 use Smaily\Connect\Settings\SetupState;
@@ -21,6 +22,7 @@ use Smaily\Connect\Smaily\ContactAccount;
 use Smaily\Connect\Smaily\ContactAudience;
 use Smaily\Connect\Smaily\ContactReconciler;
 use Smaily\Connect\Smaily\ContactSyncMode;
+use Smaily\Connect\Smaily\EmailParameters;
 use Smaily\Connect\Smaily\EventQueue;
 use Smaily\Connect\Smaily\RecEngine\Support\AttributionShape;
 use Smaily\Connect\Support\ContactLanguageResolver;
@@ -53,7 +55,8 @@ use Smaily\Connect\Support\MarketingConsent;
  *   - the "Sync contacts to Smaily" switch — on by default (PLUGIN.md §5
  *     step 2), read through ContactSyncMode::sync_enabled()
  *   - smly_plus_welcome_enabled         — off (opt-in via Settings UI); the
- *     welcome also needs the contact sync to send the contact (PRO-4093)
+ *     welcome also needs the contact sync to send the contact (PRO-4093),
+ *     except for a newsletter form signup (CON-478)
  *   - smly_plus_first_order_enabled     — off (opt-in via Settings UI)
  */
 class HookHandler {
@@ -66,9 +69,10 @@ class HookHandler {
 	 * Filter deciding whether a shopper's marketing opt-in in the store starts
 	 * the welcome automation (PRO-4093). Consulted only for an opt-in that
 	 * would start it — the welcome toggle on, the contact sync sending the
-	 * contact. Receives ( bool $eligible = true, int $user_id (0 for a guest),
-	 * string $source ), where $source is the storefront act: one of the
-	 * SOURCE_* constants below. Return false to start no welcome for it.
+	 * contact (a newsletter form signup: the toggle alone, CON-478). Receives
+	 * ( bool $eligible = true, int $user_id (0 for a guest), string $source ),
+	 * where $source is the storefront act: one of the SOURCE_* constants
+	 * below. Return false to start no welcome for it.
 	 */
 	public const FILTER_WELCOME_ELIGIBLE = 'smaily_connect_welcome_eligible';
 
@@ -77,6 +81,23 @@ class HookHandler {
 	public const SOURCE_BLOCK_CHECKOUT = 'block_checkout';
 	public const SOURCE_REGISTRATION   = 'registration';
 	public const SOURCE_MY_ACCOUNT     = 'my_account';
+	public const SOURCE_NEWSLETTER     = 'newsletter_form';
+
+	/** At most one newsletter-form welcome per address in this window (CON-478). */
+	public const FORM_WELCOME_COOLDOWN = 86400;
+
+	/** Transient prefix of that window; the rest of the key is wp_hash() of the address. */
+	public const FORM_WELCOME_COOLDOWN_PREFIX = 'smly_form_welcome_';
+
+	/**
+	 * At most this many newsletter-form welcomes from one posting address
+	 * (REMOTE_ADDR) in FORM_WELCOME_COOLDOWN carry the welcome's discount
+	 * code; a later one goes without it (CON-478 audit, Erkki's decision).
+	 */
+	public const FORM_WELCOME_CODES_PER_ADDRESS = 3;
+
+	/** Transient prefix of that count; the rest of the key is wp_hash() of the posting address. */
+	public const FORM_WELCOME_CODES_PREFIX = 'smly_form_codes_';
 
 	public const OPTION_WELCOME_ENABLED     = 'smly_plus_welcome_enabled';
 	public const OPTION_FIRST_ORDER_ENABLED = 'smly_plus_first_order_enabled';
@@ -293,6 +314,69 @@ class HookHandler {
 		$this->enqueue_welcome( (string) $user->ID, $this->build_automation_payload( $user, 'welcome' ) );
 	}
 
+	/**
+	 * A signup through the store's newsletter form (CON-478) — the block, the
+	 * shortcode, the classic widget or the Elementor widget, posted to
+	 * SignupEndpoint. The form is new consent: the contact is subscribed in
+	 * Smaily — again, after an unsubscribe — whatever the contact sync
+	 * setting, as the forms did when they posted straight to Smaily. With
+	 * the welcome on it starts the store's welcome after the subscribe,
+	 * which carries the language first, so the workflow can branch on it
+	 * with contact sync off; the welcome asks Smaily to force the opt-in, so
+	 * it reaches a contact whose subscribe has not gone through yet. Not
+	 * behind setup_completed for the subscribe: a store that never finished
+	 * the wizard kept its forms working.
+	 *
+	 * @param string                $language Short language code, or '' to leave Smaily's as it is.
+	 * @param array<string, string> $fields   The form's hidden fields.
+	 *
+	 * @return bool Whether the subscribe was queued.
+	 */
+	public function enqueue_form_signup( string $email, string $name, string $language, array $fields ): bool {
+		unset( $fields['email'], $fields['language'], $fields['is_unsubscribed'] );
+		if ( $name !== '' ) {
+			$fields['name'] = $name;
+		}
+
+		$contact = array(
+			'email'  => $email,
+			'fields' => $fields,
+		);
+		if ( $language !== '' ) {
+			$contact['language'] = $language;
+		}
+
+		// A keyed hash: the eraser clears contact_key but keeps the row's
+		// name, so an unkeyed one could be matched against an erased address.
+		$entity_id = 'form:' . substr( wp_hash( strtolower( trim( $email ) ) ), 0, 16 );
+		$subscribe = self::with_account( $contact + array( 'is_unsubscribed' => 0 ), $language );
+		if ( $this->queue->enqueue( self::EVENT_CONTACT_SYNC, $entity_id, $subscribe ) === null ) {
+			return false;
+		}
+
+		// One form welcome per address per FORM_WELCOME_COOLDOWN, across
+		// requests: the route is public, so someone with many addresses could
+		// otherwise make the store's Smaily account mail one person again and
+		// again. Keyed on a keyed hash, never the address; a finite TTL keeps
+		// the transient out of autoload. The subscribe above is never held.
+		$cooldown = self::FORM_WELCOME_COOLDOWN_PREFIX . wp_hash( strtolower( trim( $email ) ) );
+		if ( get_transient( $cooldown ) === false && $this->welcome_allowed( 0, self::SOURCE_NEWSLETTER ) ) {
+			set_transient( $cooldown, 1, self::FORM_WELCOME_COOLDOWN );
+			$welcome                 = $contact;
+			$welcome['fields']       = array_merge( $fields, EmailParameters::automation( 'welcome' ) );
+			$welcome['force_opt_in'] = true;
+			// Anyone can post the form, so one posting address gets a few
+			// discount codes a day; past that the welcome goes without one.
+			// REMOTE_ADDR only, under a keyed hash, in a fixed window.
+			if ( RequestThrottle::exceeded( self::FORM_WELCOME_CODES_PREFIX . wp_hash( RequestThrottle::client_ip() ), self::FORM_WELCOME_CODES_PER_ADDRESS, self::FORM_WELCOME_COOLDOWN ) ) {
+				$welcome[ AutomationDiscount::PAYLOAD_WITHHELD ] = true;
+			}
+			$this->enqueue_welcome( $entity_id, $welcome );
+		}
+
+		return true;
+	}
+
 	/** The guest twin of maybe_enqueue_welcome(): the order's billing contact. */
 	private function maybe_enqueue_guest_welcome( \WC_Order $order, string $source ): void {
 		if ( (string) $order->get_billing_email() === '' || ! $this->welcome_allowed( 0, $source ) ) {
@@ -300,7 +384,11 @@ class HookHandler {
 		}
 
 		$payload           = $this->build_guest_payload( $order );
-		$payload['fields'] = array_merge( $payload['fields'], AutomationMarker::stamp( 'welcome' ) );
+		$payload['fields'] = array_merge(
+			$payload['fields'],
+			self::order_names( $order ),
+			EmailParameters::automation( 'welcome' )
+		);
 
 		$this->enqueue_welcome( 'order:' . $order->get_id(), $payload );
 	}
@@ -608,16 +696,23 @@ class HookHandler {
 			return;
 		}
 
+		// The common email parameters (CON-495) beside the older names, which
+		// keep their values: `order_id`, `order_currency`.
 		$order_id = (string) $order->get_id();
+		$currency = (string) $order->get_currency();
 		$payload  = array(
 			'email'   => $email,
 			'fields'  => array_merge(
 				array(
 					'order_id'       => $order_id,
-					'order_total'    => (string) $order->get_total(),
-					'order_currency' => $order->get_currency(),
+					'order_total'    => EmailParameters::amount( (float) $order->get_total(), $currency ),
+					'order_currency' => $currency,
+					'is_first_order' => 'true',
+					'order_number'   => (string) $order->get_order_number(),
+					'currency'       => $currency,
 				),
-				AutomationMarker::stamp( 'first_order' )
+				self::order_names( $order ),
+				EmailParameters::automation( 'first_order' )
 			),
 			'user_id' => (int) $order->get_customer_id(),
 		);
@@ -700,6 +795,16 @@ class HookHandler {
 		}
 
 		return $payload;
+	}
+
+	/**
+	 * The order's billing name as an automation email sends it (CON-495):
+	 * each name the order knows; an unknown one is left out.
+	 *
+	 * @return array<string, string>
+	 */
+	private static function order_names( \WC_Order $order ): array {
+		return EmailParameters::names( (string) $order->get_billing_first_name(), (string) $order->get_billing_last_name() );
 	}
 
 	/**
@@ -793,6 +898,10 @@ class HookHandler {
 	}
 
 	/**
+	 * The contact sync's fields plus the common email parameters (CON-495):
+	 * the names ride the email whatever the merchant's field selection; a
+	 * name the account lacks is left out.
+	 *
 	 * @param string $trigger AutomationRouter trigger slug — also picks the
 	 *                        PRO-1681 marker field recording this run.
 	 *
@@ -803,7 +912,8 @@ class HookHandler {
 			'email'  => (string) $user->user_email,
 			'fields' => array_merge(
 				$this->payload_builder()->build_fields( $user ),
-				AutomationMarker::stamp( $trigger )
+				EmailParameters::names( (string) $user->first_name, (string) $user->last_name ),
+				EmailParameters::automation( $trigger )
 			),
 		);
 

@@ -13,6 +13,7 @@ defined( 'ABSPATH' ) || exit;
 
 use Smaily\Connect\Bootstrap;
 use Smaily\Connect\DB\LegacyOrderDateIndex;
+use Smaily\Connect\Integrations\WooCommerce\HookHandler;
 use Smaily\Connect\Integrations\WooCommerce\LandingCapture;
 use Smaily\Connect\Integrations\WooCommerce\StorefrontRecommendations;
 use Smaily\Connect\Report\InstallationReport;
@@ -216,11 +217,22 @@ final class EndpointRegistry {
 				new RecEngineSettings(),
 				new LandingCapture( new RecEngineSettings() )
 			),
+			// The public newsletter signup the store's forms post to (CON-478).
+			new SignupEndpoint(
+				static function () use ( $bootstrap ): bool {
+					return $bootstrap->credentials()->has_default();
+				},
+				static function ( string $email, string $name, string $language, array $fields ) use ( $bootstrap ): bool {
+					return ( new HookHandler( $bootstrap->event_queue() ) )->enqueue_form_signup( $email, $name, $language, $fields );
+				}
+			),
 			// Closing the Campaign Intelligence banner on top of Settings (CON-350).
 			new NoticesEndpoint(),
 			// The Dashboard's state (CON-464): local queue counts and the
 			// health check's stored state — no engine or Smaily call.
 			new DashboardEndpoint( new RecEngineSettings() ),
+			// The order fields the transactional emails can carry (CON-501).
+			new TransactionalOrderFieldsEndpoint(),
 		);
 	}
 
@@ -350,6 +362,11 @@ final class EndpointRegistry {
 				'method' => 'POST',
 				'path'   => '/land',
 			),
+			// The public newsletter signup the store's forms post to (CON-478).
+			array(
+				'method' => 'POST',
+				'path'   => '/signup',
+			),
 			// Closing the Campaign Intelligence banner on top of Settings (CON-350).
 			array(
 				'method' => 'POST',
@@ -359,6 +376,10 @@ final class EndpointRegistry {
 			array(
 				'method' => 'GET',
 				'path'   => '/dashboard',
+			),
+			array(
+				'method' => 'GET',
+				'path'   => '/transactional/order-fields',
 			),
 		);
 	}

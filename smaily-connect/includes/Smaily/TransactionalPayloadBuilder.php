@@ -35,8 +35,14 @@ use Smaily\Connect\Support\DebugLog;
  * again here, unlike an order ITEM's get_total() which is net and needs
  * + get_total_tax() (see product_fields()).
  *
- * Not final: unit tests subclass to stub the price-display seam (needs a
- * real WC pricing stack), mirroring CartPayloadBuilder.
+ * Every amount reads in the common email format (CON-495): `99.99 EUR`,
+ * the store's price decimals and the order's currency code
+ * (EmailParameters::amount()). `store_name` and `store_url` name the shop,
+ * and the description is plain text — the common parameters every Connect
+ * plugin sends.
+ *
+ * Not final: unit tests subclass to stub the image seam (needs a real WC
+ * media stack), mirroring CartPayloadBuilder.
  */
 class TransactionalPayloadBuilder {
 
@@ -78,7 +84,9 @@ class TransactionalPayloadBuilder {
 	public const FILTER_FIELDS         = 'smaily_connect_transactional_email_fields';
 	public const FILTER_PRODUCT_FIELDS = 'smaily_connect_transactional_email_product_fields';
 
-	private const EXTRA_KEY_PATTERN  = '/^[a-z][a-z0-9_]{0,63}$/';
+	/** The merge-tag rule: a filter's keys and a ticked order field's tag (TransactionalOrderFields) both meet it. */
+	public const EXTRA_KEY_PATTERN = '/^[a-z][a-z0-9_]{0,63}$/';
+
 	private const EXTRA_MAX_KEYS     = 20;
 	private const EXTRA_VALUE_LENGTH = 1000;
 
@@ -108,30 +116,45 @@ class TransactionalPayloadBuilder {
 
 		// Every order-level money field is GROSS, like order_total (PRO-1241):
 		// the subtotal is the product lines after discounts, the shipping
-		// carries its tax.
+		// carries its tax. CON-506: all of them, and the tax, are added up
+		// from the order's lines — product, fee and shipping — each line
+		// rounded first, so subtotal + fees + shipping is the total. The
+		// stored tax and shipping tax are not read: a fee or shipping plugin
+		// can leave them out of step with the lines.
 		$total    = (float) $order->get_total();
 		$subtotal = 0.0;
+		$tax      = 0.0;
 		foreach ( $items as $item ) {
-			$subtotal += (float) $item->get_total() + (float) $item->get_total_tax();
+			$subtotal += $this->gross( $item );
+			$tax      += $this->line_tax( $item );
 		}
-		$tax      = (float) $order->get_total_tax();
-		$shipping = (float) $order->get_shipping_total() + (float) $order->get_shipping_tax();
+		$fees = array_values( $order->get_fees() );
+		foreach ( $fees as $fee ) {
+			$tax += $this->line_tax( $fee );
+		}
+		$shipping = 0.0;
+		foreach ( $order->get_shipping_methods() as $line ) {
+			$shipping += $this->gross( $line );
+			$tax      += $this->line_tax( $line );
+		}
 		$status   = (string) $order->get_status();
+		$currency = $this->currency( $order );
+		$store    = EmailParameters::store();
 
 		$context = array(
 			'order_number'       => $this->escape( (string) $order->get_order_number() ),
 			// Already gross (products + shipping + tax − discounts, as
 			// charged) — do not add get_total_tax() on top (PRO-1241).
-			'order_total'        => $this->price_display( $total ),
-			'currency'           => $this->currency( $order ),
+			'order_total'        => EmailParameters::amount( $total, $currency ),
+			'currency'           => $currency,
 			'payment_method'     => $this->escape( (string) $order->get_payment_method_title() ),
 			'shipping_method'    => $this->escape( (string) $order->get_shipping_method() ),
 			'first_name'         => $this->escape( (string) $order->get_billing_first_name() ),
 			'last_name'          => $this->escape( (string) $order->get_billing_last_name() ),
 			// PRO-3190: the rest of what a real confirmation shows.
-			'order_subtotal'     => $this->price_display( $subtotal ),
-			'order_tax'          => $this->price_display( $tax ),
-			'order_shipping'     => $this->price_display( $shipping ),
+			'order_subtotal'     => EmailParameters::amount( $subtotal, $currency ),
+			'order_tax'          => EmailParameters::amount( $tax, $currency ),
+			'order_shipping'     => EmailParameters::amount( $shipping, $currency ),
 			'order_total_raw'    => $this->raw_amount( $total ),
 			'order_subtotal_raw' => $this->raw_amount( $subtotal ),
 			'order_tax_raw'      => $this->raw_amount( $tax ),
@@ -140,6 +163,10 @@ class TransactionalPayloadBuilder {
 			'order_status_id'    => $this->escape( $status ),
 			'payment_method_id'  => $this->escape( (string) $order->get_payment_method() ),
 			'shipping_method_id' => $this->escape( $this->shipping_method_ids( $order ) ),
+			// CON-495: the shop, like every Connect plugin names it. A URL,
+			// like product_url: not HTML-escaped.
+			'store_name'         => $this->escape( $store['store_name'] ),
+			'store_url'          => $store['store_url'],
 		);
 
 		if ( $trigger === TransactionalGate::TRIGGER_PAYMENT_REMINDER ) {
@@ -152,11 +179,19 @@ class TransactionalPayloadBuilder {
 			$context += $this->personal_data_fields( $order );
 		}
 
-		$context += $this->product_fields( $order, $items );
+		// CON-501: the order fields the merchant ticked in the settings, each
+		// under its merge tag, '' when this order lacks it. Escaped and cut
+		// like a filter's extras; the filter below cannot overwrite them.
+		foreach ( TransactionalOrderFields::values( $order ) as $tag => $value ) {
+			$context[ $tag ] ??= $this->escape( mb_substr( $value, 0, self::EXTRA_VALUE_LENGTH ) );
+		}
+
+		$context += $this->product_fields( $order, $items, $currency );
+		$context += $this->fee_fields( $fees, $currency );
 
 		// Built-in keys always win: an extra may use none of them, nor a
-		// personal-data or over_10_products key that is absent right now.
-		$reserved = $context + array_fill_keys( self::PERSONAL_DATA_KEYS, '' ) + array( 'over_10_products' => '' );
+		// personal-data key that is absent right now.
+		$reserved = $context + array_fill_keys( self::PERSONAL_DATA_KEYS, '' );
 		$accepted = array();
 
 		return $context + $this->clean_extras(
@@ -216,7 +251,7 @@ class TransactionalPayloadBuilder {
 	/**
 	 * The `product_<field>_1..10` matrix, mirroring CartPayloadBuilder's
 	 * legacy-parity shape: every slot prefilled '', filled per order line,
-	 * `over_10_products` flagged past slot 10.
+	 * `over_10_products` prefilled '' too and flagged past slot 10 (CON-495).
 	 *
 	 * A merchant's per-line extras join the matrix: every slot prefilled ''
 	 * for each extra key any line returned.
@@ -225,7 +260,7 @@ class TransactionalPayloadBuilder {
 	 *
 	 * @return array<string, string>
 	 */
-	private function product_fields( \WC_Order $order, array $valid_items ): array {
+	private function product_fields( \WC_Order $order, array $valid_items, string $currency ): array {
 		$reserved   = array_fill_keys( self::PRODUCT_KEYS, '' );
 		$extra_keys = array();
 		$extras     = array();
@@ -241,13 +276,13 @@ class TransactionalPayloadBuilder {
 			);
 		}
 
-		$fields = ProductMatrixBuilder::prefill( array_merge( self::PRODUCT_KEYS, array_keys( $extra_keys ) ) );
+		$fields = ProductMatrixBuilder::prefill( array_merge( self::PRODUCT_KEYS, array_keys( $extra_keys ) ) ) + array( 'over_10_products' => '' );
 		$slot   = 0;
 
 		return ProductMatrixBuilder::fill(
 			$fields,
 			$valid_items,
-			function ( \WC_Order_Item_Product $item ) use ( $extras, &$slot ): array {
+			function ( \WC_Order_Item_Product $item ) use ( $extras, &$slot, $currency ): array {
 				$line_extras = $extras[ $slot ] ?? array();
 				++$slot;
 
@@ -263,15 +298,71 @@ class TransactionalPayloadBuilder {
 					'product_name'             => $this->escape( (string) $item->get_name() ),
 					'product_sku'              => $product instanceof \WC_Product ? (string) $product->get_sku() : '',
 					'product_quantity'         => (string) $qty,
-					'product_price'            => $qty > 0 ? $this->price_display( $total_gross / $qty ) : '',
-					'product_base_price'       => $qty > 0 ? $this->price_display( $subtotal_gross / $qty ) : '',
-					'product_description'      => $product instanceof \WC_Product ? $this->escape( (string) $product->get_description() ) : '',
+					'product_price'            => $qty > 0 ? EmailParameters::amount( $total_gross / $qty, $currency ) : '',
+					'product_base_price'       => $qty > 0 ? EmailParameters::amount( $subtotal_gross / $qty, $currency ) : '',
+					'product_description'      => $product instanceof \WC_Product ? $this->escape( EmailParameters::plain_text( (string) $product->get_description() ) ) : '',
 					'product_image_url'        => $product instanceof \WC_Product ? $this->product_image_url( $product ) : '',
 					'product_url'              => $product instanceof \WC_Product ? ProductMatrixBuilder::product_url( $product, $item ) : '',
 					'product_discount_percent' => $this->discount_percent( $total_gross, $subtotal_gross ),
 				) + $line_extras;
 			}
 		);
+	}
+
+	/**
+	 * The order's fee lines (CON-506) — a deposit, a handling or payment fee,
+	 * free shipping given as a negative fee: `order_fee_name_N` and
+	 * `order_fee_N` (the fee with its tax, its sign kept) for slots 1..10,
+	 * every unused slot '' like the product slots; `order_fees_total` adds
+	 * up every fee, those past slot 10 too, which flag `over_10_fees`.
+	 *
+	 * @param array<int, \WC_Order_Item_Fee> $fees
+	 *
+	 * @return array<string, string>
+	 */
+	private function fee_fields( array $fees, string $currency ): array {
+		$fields = ProductMatrixBuilder::prefill( array( 'order_fee_name', 'order_fee' ) ) + array( 'over_10_fees' => '' );
+		$sum    = 0.0;
+		foreach ( $fees as $index => $fee ) {
+			$amount = $this->gross( $fee );
+			$sum   += $amount;
+			$slot   = $index + 1;
+			if ( $slot > ProductMatrixBuilder::MAX_PRODUCTS ) {
+				$fields['over_10_fees'] = 'true';
+				continue;
+			}
+			$fields[ 'order_fee_name_' . $slot ] = $this->escape( (string) $fee->get_name() );
+			$fields[ 'order_fee_' . $slot ]      = EmailParameters::amount( $amount, $currency );
+		}
+		$fields['order_fees_total'] = EmailParameters::amount( $sum, $currency );
+
+		return $fields;
+	}
+
+	/**
+	 * A product, fee or shipping line with its tax, rounded to the store's
+	 * price decimals (CON-506). WooCommerce keeps a line's net amount
+	 * unrounded when prices are entered with tax (10.00 at 24 %: 8.06452 +
+	 * 1.94) and charges the rounded line, so the lines are rounded before
+	 * they are added — adding them first can read a cent off the total.
+	 *
+	 * @param \WC_Order_Item_Product|\WC_Order_Item_Fee|\WC_Order_Item_Shipping $line
+	 */
+	private function gross( $line ): float {
+		return round( (float) $line->get_total() + (float) $line->get_total_tax(), $this->price_decimals() );
+	}
+
+	/**
+	 * A line's tax, rounded like gross().
+	 *
+	 * @param \WC_Order_Item_Product|\WC_Order_Item_Fee|\WC_Order_Item_Shipping $line
+	 */
+	private function line_tax( $line ): float {
+		return round( (float) $line->get_total_tax(), $this->price_decimals() );
+	}
+
+	private function price_decimals(): int {
+		return max( 0, (int) wc_get_price_decimals() );
 	}
 
 	/**
@@ -380,17 +471,6 @@ class TransactionalPayloadBuilder {
 	}
 
 	/**
-	 * Display-formatted price (currency-symboled, HTML-tag-stripped) — ready
-	 * to drop straight into an email merge tag. Protected seam: needs a real
-	 * WC pricing stack, so unit tests stub it (mirrors CartPayloadBuilder).
-	 */
-	protected function price_display( float $amount ): string {
-		$price = wc_price( $amount );
-
-		return wp_strip_all_tags( html_entity_decode( $price, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401 ) );
-	}
-
-	/**
 	 * Featured image, else first gallery image (CartPayloadBuilder parity).
 	 * Thin wrapper over the shared ProductMatrixBuilder fallback — kept as
 	 * its own protected method so unit tests can still stub this exact seam.
@@ -399,9 +479,13 @@ class TransactionalPayloadBuilder {
 		return ProductMatrixBuilder::image_url( $product );
 	}
 
+	/**
+	 * The order's currency code, else the store's, else '' (CON-495: an
+	 * unknown code is never guessed; the amounts then carry none).
+	 */
 	private function currency( \WC_Order $order ): string {
 		$currency = trim( (string) $order->get_currency() );
-		return $currency !== '' ? $currency : 'EUR';
+		return $currency !== '' ? $currency : trim( (string) get_woocommerce_currency() );
 	}
 
 	/**

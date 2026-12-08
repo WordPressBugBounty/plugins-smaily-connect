@@ -17,7 +17,11 @@ defined( 'ABSPATH' ) || exit;
  * feature off (or an unresolved mapping/credentials) instantly restores
  * WooCommerce's own email, never leaving a customer with NO confirmation.
  *
- *   - order_confirmation replaces `customer_processing_order`;
+ *   - order_confirmation replaces `customer_processing_order` and
+ *     `customer_on_hold_order` — the confirmation goes out on hold for a
+ *     bank transfer or cheque (CON-500), so WooCommerce's On hold email
+ *     would be a second one (CON-502); only for an order placed at the
+ *     checkout, the orders the confirmation goes to (audit M1);
  *   - shipping_confirmation replaces `customer_completed_order`, and ONLY
  *     when 'completed' is in the merchant's shipped-status set — a custom
  *     shipped status (e.g. "Shipped") has no native WC email to suppress.
@@ -27,13 +31,14 @@ defined( 'ABSPATH' ) || exit;
  * Fail-open (design point 7) needs to re-fire the very email this class
  * suppresses, bypassing the suppression for that one call —
  * fire_native_bypassing_suppression() flips a request-scoped static flag
- * the two filter callbacks check first.
+ * the filter callbacks check first.
  *
  * Not final: tests inject a gate double.
  */
 class TransactionalSuppression {
 
 	public const EMAIL_CLASS_ORDER_CONFIRMATION    = 'WC_Email_Customer_Processing_Order';
+	public const EMAIL_CLASS_ON_HOLD_CONFIRMATION  = 'WC_Email_Customer_On_Hold_Order';
 	public const EMAIL_CLASS_SHIPPING_CONFIRMATION = 'WC_Email_Customer_Completed_Order';
 
 	/** Request-scoped: true only for the duration of a fail-open re-fire call. */
@@ -47,6 +52,7 @@ class TransactionalSuppression {
 
 	public function register(): void {
 		add_filter( 'woocommerce_email_enabled_customer_processing_order', array( $this, 'filter_processing_order' ), 10, 2 );
+		add_filter( 'woocommerce_email_enabled_customer_on_hold_order', array( $this, 'filter_on_hold_order' ), 10, 2 );
 		add_filter( 'woocommerce_email_enabled_customer_completed_order', array( $this, 'filter_completed_order' ), 10, 2 );
 	}
 
@@ -62,11 +68,41 @@ class TransactionalSuppression {
 	 * @return mixed
 	 */
 	public function filter_processing_order( $enabled, $order = null ) {
+		return $this->filter_order_confirmation( $enabled, $order );
+	}
+
+	/**
+	 * The On hold email, under the same gate as the Processing one (CON-502).
+	 *
+	 * @param mixed $enabled
+	 * @param mixed $order
+	 *
+	 * @return mixed
+	 */
+	public function filter_on_hold_order( $enabled, $order = null ) {
+		return $this->filter_order_confirmation( $enabled, $order );
+	}
+
+	/**
+	 * An order not placed at the checkout gets no Smaily confirmation
+	 * (CON-500), so it keeps WooCommerce's own email (pre-3.28.0 audit M1).
+	 *
+	 * @param mixed $enabled
+	 * @param mixed $order
+	 *
+	 * @return mixed
+	 */
+	private function filter_order_confirmation( $enabled, $order ) {
 		if ( self::$bypass ) {
 			return $enabled;
 		}
 
-		return $this->gate->resolve_if_open( TransactionalGate::TRIGGER_ORDER_CONFIRMATION, self::as_order( $order ) ) !== null ? false : $enabled;
+		$order = self::as_order( $order );
+		if ( $order !== null && ! PaymentReminderCheck::placed_at_checkout( $order ) ) {
+			return $enabled;
+		}
+
+		return $this->gate->resolve_if_open( TransactionalGate::TRIGGER_ORDER_CONFIRMATION, $order ) !== null ? false : $enabled;
 	}
 
 	/**
