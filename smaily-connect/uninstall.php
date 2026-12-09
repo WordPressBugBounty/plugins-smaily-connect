@@ -193,6 +193,7 @@ $tables = array(
 	'smly_plus_cart_session',
 	'smly_plus_event_queue',
 	'smly_rec_event_queue',
+	'smly_rec_stock_alert',
 	'smly_rec_visitor',
 );
 foreach ( $tables as $suffix ) {
@@ -203,6 +204,8 @@ foreach ( $tables as $suffix ) {
 
 // --- 3. User meta freshness markers seeded by BackfillJob. ----------------
 delete_metadata( 'user', 0, '_smaily_synced_at', '', true );
+// The price group the engine last stored per customer (CON-382).
+delete_metadata( 'user', 0, '_smly_rec_price_group', '', true );
 
 // The orders-import index a legacy-storage store got on the posts table
 // (CON-259, DB\LegacyOrderDateIndex): dropped when it exists, never another

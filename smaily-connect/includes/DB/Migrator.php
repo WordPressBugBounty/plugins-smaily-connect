@@ -57,9 +57,11 @@ final class Migrator {
 	/**
 	 * The schema version this code reads and writes (CON-282). Background
 	 * import work waits until it is applied (schema_ready()). Keep it at the
-	 * highest migration file — MigratorTest pins that.
+	 * highest migration file — MigratorTest pins that. Migration 014 adds
+	 * the stock alert table (CON-360); the column check below stays on 013's
+	 * column, which the imports need.
 	 */
-	public const REQUIRED_VERSION = 13;
+	public const REQUIRED_VERSION = 14;
 
 	/** What a `.php` migration answers when it is not done but must not hold back the later ones. */
 	public const DEFERRED = 'deferred';
@@ -177,7 +179,7 @@ final class Migrator {
 
 		global $wpdb;
 		$table = $wpdb->prefix . self::REQUIRED_TABLE;
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- the plugin's own table; remembered for the request above.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- the plugin's own table ($wpdb->prefix + a constant); remembered for the request above.
 		$found = $wpdb->get_var( $wpdb->prepare( "SHOW COLUMNS FROM {$table} LIKE %s", self::REQUIRED_COLUMN ) );
 		if ( $found === null && (string) ( $wpdb->last_error ?? '' ) !== '' ) {
 			return null;

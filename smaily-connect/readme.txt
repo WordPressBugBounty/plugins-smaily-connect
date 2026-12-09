@@ -6,7 +6,7 @@ Requires at least: 6.6
 Tested up to: 7.2
 WC requires at least: 6.9
 WC tested up to: 10.7
-Stable tag: 3.28.0
+Stable tag: 3.30.0
 License: GPLv3 or later
 
 Connect WordPress and WooCommerce to Smaily to collect subscribers, automate emails and add optional personalized product recommendations.
@@ -100,7 +100,7 @@ The plugin uses the [Smaily Public API](https://smaily.com/help/api/) to connect
 
 **Smaily installation report**
 
-When a Smaily account is connected, Smaily Connect sends Smaily (https://subscription.smaily.com) an installation report when you save the settings, once a day, and when you remove a connection or deactivate the plugin, authenticated with the connected Smaily account's API credentials, which Smaily only checks and never stores: the site address, the WordPress, WooCommerce, PHP and plugin versions, the connected Smaily accounts, the switched-on features, whether each connection works (error codes only) and the time of the last successful sync — never customer, subscriber or order data.
+When a Smaily account is connected, Smaily Connect sends Smaily (https://subscription.smaily.com) an installation report when you save the settings, once a day, and when you remove a connection or deactivate the plugin, authenticated with the connected Smaily account's API credentials, which Smaily only checks and never stores: the site address, the WordPress, WooCommerce, PHP and plugin versions, the connected Smaily accounts, the switched-on features, the names of the extra order fields you chose for transactional emails (never their values), whether each connection works (error codes only) and the time of the last successful sync — never customer, subscriber or order data.
 
 **Smaily Campaign Intelligence — optional**
 
@@ -120,6 +120,8 @@ Once Campaign Intelligence is connected, the plugin sends the following WooComme
 * when the site administrator presses "Open Campaign Intelligence" in Settings, the signed-in administrator's email address, to get a one-time sign-in link to the store's Campaign Intelligence console;
 * browsing events, including product views, searches, cart events and checkout events, only when browse tracking is enabled and the shopper has given the required consent;
 * requests for a shopper's product recommendations, when a page with the Smaily Recommendations block or shortcode loads and the shopper has given marketing consent. The shopper's browser asks your store, and your store asks Campaign Intelligence, sending the logged-in customer's store user ID or the store's visitor cookie value;
+* back-in-stock requests, only when the "Notify me when it's back" button is switched on: the product's key, when and where the shopper asked (the product page or My Account) and, for a logged-in shopper's request or cancellation, the shopper's email address, store user ID and the marketing consent the store recorded; for a guest's request, the email address the guest typed. To decide whether the button shows, the plugin also reads whether the store's back-in-stock email is live (at most once every 15 minutes), which carries no personal data;
+* on a store with WooCommerce Memberships, membership price groups: with each product, its price for each set of membership discount plans, keyed by the plans' IDs; with each customer record, the key of the customer's set of plans — never plan names or discount percentages;
 * when the site administrator uses Edit design, requests for the list of email designs and for a one-time link to a design page, with the address of the admin page to return to;
 * when the site administrator presses "Send test email" on a Campaign Intelligence email, the address typed next to it and the store's default language: Campaign Intelligence adds that address to the store's Smaily list as a test contact and sends it one test of the email; and when the administrator turns that email's test mode off or on, the administrator's WordPress user ID;
 * when the site administrator disconnects Campaign Intelligence or deletes the plugin, a request that ends the connection: Campaign Intelligence revokes the plugin's key and, if the store has no other connection, pauses the store and keeps its data; and
@@ -196,6 +198,29 @@ Use the [Smaily Connect documentation](https://smaily.com/connect-woo/) for setu
 == Changelog ==
 
 The latest releases are listed here. Earlier releases are listed at https://github.com/sendsmaily/smaily-wordpress-plugin/releases
+
+= 3.30.0 =
+* New: a "Notify me when it's back" button for stores connected to Campaign Intelligence. It is off by default: switch it on in Smaily Connect → Settings → Campaign Intelligence. Shoppers see it on an out-of-stock product only while your back-in-stock email is live in Campaign Intelligence. A logged-in shopper who gave newsletter consent asks with one click and finds their requests under My Account → Stock alerts; a guest types an email address. Change the texts in WooCommerce → Settings → Products → Inventory, and place the button with the new block or the [smaily_stock_alert] shortcode. If your firewall filters requests, let /wp-json/smaily-connect/v1/stock-alert through. The update refreshes the store's permalinks once so the new My Account page opens.
+* New: a stock alert closes in My Account once the product can be ordered again.
+* New: on a store with WooCommerce Memberships, Campaign Intelligence receives member prices — each product's price for each set of membership discount plans, and each customer's set of plans (never plan names or discount percentages). A product that a YITH Dynamic Pricing rule targets gets no member price. Changing a membership discount rule or plan restarts the products import, and the customers import when the plans change.
+* Changed: on a WooCommerce Memberships store, the price sent to Campaign Intelligence is always the public price, never a logged-in member's discounted price.
+* Changed: an order paid in another currency reaches Campaign Intelligence in the store's default currency when WooPayments, CURCY or Aelia Currency Switcher stored the exchange rate on the order. Without a stored rate, or with one that cannot be right, the order is sent as charged.
+* Changed: the installation report names the merge tags of the extra order fields you chose for transactional emails, never their values.
+* Improved (pre-release review): a guest's stock alert address that could not be sent within a day is deleted unsent; WordPress's personal data export and erasure include the membership price group; a stock alert request over the per-address limit leaves a line in the debug log.
+* Improved: the release package no longer carries the empty vendor/bin folder.
+* Docs: the merchant guide describes the button and its texts, and the real-IP setting a store behind a proxy or CDN needs.
+
+= 3.29.0 =
+* Changed: with the welcome email on, every newsletter tick in the store (at checkout, on registration and in My Account) starts the welcome email, whatever "Sync contacts to Smaily" says. When contact sync does not send that shopper to Smaily, the tick adds them to Smaily as a subscriber, and a shopper who unsubscribed earlier is subscribed again.
+* Changed: one address gets at most one welcome email a day, and one connection address gets at most three welcome discount codes a day — the newsletter forms and the ticks in the store counted together. A later welcome from that address goes out without a code.
+* Changed: unsubscribes made in Smaily reach the store every 15 minutes (before, once a day), while contact sync or the welcome email is on.
+* Changed: a cancelled order that was never paid is no longer sent to Campaign Intelligence. A cancelled order that was paid, or that was already sent as a sale, is still sent.
+* Changed: the storefront waits at most 3 seconds for Smaily's consent answer, and during a Smaily outage it stops asking for 2 minutes. Logged-in shoppers see no recommendations meanwhile.
+* Changed: the "Open Campaign Intelligence" button opens only Campaign Intelligence links.
+* Changed: the blocks are built with the current WordPress block tools. They need WordPress 6.6, which the plugin already requires.
+* Improved: the plugin's admin pages load faster; the store totals they show are kept for 5 minutes.
+* Fixed: the import panel stays correct when an import is started right after the page opens.
+* Docs: the merchant guide lists the recommendation, replenishment and back-in-stock email fields.
 
 = 3.28.0 =
 * Changed: the Smaily order confirmation goes out once the order is paid (Processing or Completed) or put on hold for a bank transfer or cheque, never when the shopper presses "Place order". An unpaid or failed order gets none, and a paid On hold order gets no second one.
@@ -308,6 +333,12 @@ The latest releases are listed here. Earlier releases are listed at https://gith
 * Updated to the Smaily Campaign Intelligence API contract v1.29.0.
 
 == Upgrade Notice ==
+
+= 3.30.0 =
+Adds an optional "Notify me when it's back" button for Campaign Intelligence stores (off by default), member prices for WooCommerce Memberships stores, and orders sent in the store's default currency.
+
+= 3.29.0 =
+With the welcome email on, every newsletter tick in the store now starts it and subscribes the shopper in Smaily, whatever contact sync says. Unsubscribes made in Smaily reach the store every 15 minutes.
 
 = 3.28.0 =
 The order confirmation now goes out once the order is paid or put on hold, not at "Place order". Amounts in Smaily emails now read like "24.90 EUR". The newsletter forms lose their own workflow and start the store's welcome email instead.

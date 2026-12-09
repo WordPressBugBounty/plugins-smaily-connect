@@ -55,8 +55,8 @@ use Smaily\Connect\Support\MarketingConsent;
  *   - the "Sync contacts to Smaily" switch — on by default (PLUGIN.md §5
  *     step 2), read through ContactSyncMode::sync_enabled()
  *   - smly_plus_welcome_enabled         — off (opt-in via Settings UI); the
- *     welcome also needs the contact sync to send the contact (PRO-4093),
- *     except for a newsletter form signup (CON-478)
+ *     welcome follows the shopper's own opt-in in the store, whatever the
+ *     contact sync setting (CON-478 for the forms, CON-510 for the ticks)
  *   - smly_plus_first_order_enabled     — off (opt-in via Settings UI)
  */
 class HookHandler {
@@ -68,8 +68,8 @@ class HookHandler {
 	/**
 	 * Filter deciding whether a shopper's marketing opt-in in the store starts
 	 * the welcome automation (PRO-4093). Consulted only for an opt-in that
-	 * would start it — the welcome toggle on, the contact sync sending the
-	 * contact (a newsletter form signup: the toggle alone, CON-478). Receives
+	 * would start it — the welcome toggle on, whatever the contact sync
+	 * setting (CON-478, CON-510). Receives
 	 * ( bool $eligible = true, int $user_id (0 for a guest), string $source ),
 	 * where $source is the storefront act: one of the SOURCE_* constants
 	 * below. Return false to start no welcome for it.
@@ -83,16 +83,21 @@ class HookHandler {
 	public const SOURCE_MY_ACCOUNT     = 'my_account';
 	public const SOURCE_NEWSLETTER     = 'newsletter_form';
 
-	/** At most one newsletter-form welcome per address in this window (CON-478). */
+	/**
+	 * At most one welcome per address in this window from a newsletter form
+	 * signup (CON-478) or a newsletter tick in the store (CON-510 audit),
+	 * the two counted together.
+	 */
 	public const FORM_WELCOME_COOLDOWN = 86400;
 
 	/** Transient prefix of that window; the rest of the key is wp_hash() of the address. */
 	public const FORM_WELCOME_COOLDOWN_PREFIX = 'smly_form_welcome_';
 
 	/**
-	 * At most this many newsletter-form welcomes from one posting address
-	 * (REMOTE_ADDR) in FORM_WELCOME_COOLDOWN carry the welcome's discount
-	 * code; a later one goes without it (CON-478 audit, Erkki's decision).
+	 * At most this many welcomes from newsletter form signups and newsletter
+	 * ticks of one posting address (REMOTE_ADDR) in FORM_WELCOME_COOLDOWN
+	 * carry the welcome's discount code; a later one goes without it (CON-478
+	 * audit, Erkki's decision; ticks since the CON-510 audit).
 	 */
 	public const FORM_WELCOME_CODES_PER_ADDRESS = 3;
 
@@ -303,15 +308,18 @@ class HookHandler {
 	 * (PRO-4093) — the checkout box, the My Account registration form or
 	 * Account details. Never for an account alone, a staff edit in wp-admin,
 	 * an import or a Smaily-side change: those reach Smaily as consent, but
-	 * nobody asked for the welcome. The caller has decided that the contact
-	 * sync sends this contact; this adds the welcome's own toggle and filter.
+	 * nobody asked for the welcome. This adds the welcome's own toggle and
+	 * filter.
+	 *
+	 * @param bool $subscribe True when contact sync does not send this contact
+	 *                        with the tick: the welcome subscribes it (CON-510).
 	 */
-	private function maybe_enqueue_welcome( \WP_User $user, string $source ): void {
+	private function maybe_enqueue_welcome( \WP_User $user, string $source, bool $subscribe = false ): void {
 		if ( ! $this->welcome_allowed( (int) $user->ID, $source ) ) {
 			return;
 		}
 
-		$this->enqueue_welcome( (string) $user->ID, $this->build_automation_payload( $user, 'welcome' ) );
+		$this->enqueue_tick_welcome( (string) $user->ID, $this->build_automation_payload( $user, 'welcome' ), $subscribe ? $user->ID . ':consent' : '' );
 	}
 
 	/**
@@ -354,31 +362,48 @@ class HookHandler {
 			return false;
 		}
 
-		// One form welcome per address per FORM_WELCOME_COOLDOWN, across
-		// requests: the route is public, so someone with many addresses could
-		// otherwise make the store's Smaily account mail one person again and
-		// again. Keyed on a keyed hash, never the address; a finite TTL keeps
-		// the transient out of autoload. The subscribe above is never held.
-		$cooldown = self::FORM_WELCOME_COOLDOWN_PREFIX . wp_hash( strtolower( trim( $email ) ) );
-		if ( get_transient( $cooldown ) === false && $this->welcome_allowed( 0, self::SOURCE_NEWSLETTER ) ) {
-			set_transient( $cooldown, 1, self::FORM_WELCOME_COOLDOWN );
+		// The subscribe above is never held; the welcome is, by the limits of
+		// a welcome anyone can start.
+		if ( $this->welcome_allowed( 0, self::SOURCE_NEWSLETTER ) ) {
 			$welcome                 = $contact;
 			$welcome['fields']       = array_merge( $fields, EmailParameters::automation( 'welcome' ) );
 			$welcome['force_opt_in'] = true;
-			// Anyone can post the form, so one posting address gets a few
-			// discount codes a day; past that the welcome goes without one.
-			// REMOTE_ADDR only, under a keyed hash, in a fixed window.
-			if ( RequestThrottle::exceeded( self::FORM_WELCOME_CODES_PREFIX . wp_hash( RequestThrottle::client_ip() ), self::FORM_WELCOME_CODES_PER_ADDRESS, self::FORM_WELCOME_COOLDOWN ) ) {
-				$welcome[ AutomationDiscount::PAYLOAD_WITHHELD ] = true;
-			}
-			$this->enqueue_welcome( $entity_id, $welcome );
+			$this->enqueue_limited_welcome( $entity_id, $welcome );
 		}
 
 		return true;
 	}
 
+	/**
+	 * Queue a welcome anyone can start — a newsletter form signup (CON-478)
+	 * or a newsletter tick in the store (CON-510): a public route, a guest
+	 * checkout before payment and a registration are open to a script. So
+	 * one address gets at most one such welcome in FORM_WELCOME_COOLDOWN,
+	 * a form signup and a tick together — else someone with many addresses
+	 * could make the store's Smaily account mail one person again and again.
+	 * And one posting address (REMOTE_ADDR only; a missing or non-IP one
+	 * shares one count) gets at most FORM_WELCOME_CODES_PER_ADDRESS welcome
+	 * discount codes in that window; past that the welcome goes without one.
+	 * Both keys are keyed hashes, never the address in clear; the finite
+	 * TTLs keep the transients out of autoload.
+	 *
+	 * @param array<string, mixed> $welcome
+	 */
+	private function enqueue_limited_welcome( string $entity_id, array $welcome ): void {
+		$cooldown = self::FORM_WELCOME_COOLDOWN_PREFIX . wp_hash( strtolower( trim( (string) $welcome['email'] ) ) );
+		if ( get_transient( $cooldown ) !== false ) {
+			return;
+		}
+		set_transient( $cooldown, 1, self::FORM_WELCOME_COOLDOWN );
+
+		if ( RequestThrottle::exceeded( self::FORM_WELCOME_CODES_PREFIX . wp_hash( RequestThrottle::client_ip() ), self::FORM_WELCOME_CODES_PER_ADDRESS, self::FORM_WELCOME_COOLDOWN ) ) {
+			$welcome[ AutomationDiscount::PAYLOAD_WITHHELD ] = true;
+		}
+		$this->enqueue_welcome( $entity_id, $welcome );
+	}
+
 	/** The guest twin of maybe_enqueue_welcome(): the order's billing contact. */
-	private function maybe_enqueue_guest_welcome( \WC_Order $order, string $source ): void {
+	private function maybe_enqueue_guest_welcome( \WC_Order $order, string $source, bool $subscribe = false ): void {
 		if ( (string) $order->get_billing_email() === '' || ! $this->welcome_allowed( 0, $source ) ) {
 			return;
 		}
@@ -390,7 +415,7 @@ class HookHandler {
 			EmailParameters::automation( 'welcome' )
 		);
 
-		$this->enqueue_welcome( 'order:' . $order->get_id(), $payload );
+		$this->enqueue_tick_welcome( 'order:' . $order->get_id(), $payload, $subscribe ? 'order:' . $order->get_id() : '' );
 	}
 
 	private function welcome_allowed( int $user_id, string $source ): bool {
@@ -400,6 +425,40 @@ class HookHandler {
 
 		/** This filter is documented on HookHandler::FILTER_WELCOME_ELIGIBLE. */
 		return (bool) apply_filters( self::FILTER_WELCOME_ELIGIBLE, true, $user_id, $source );
+	}
+
+	/**
+	 * The welcome of a shopper's tick in the store (CON-510). A tick is new
+	 * consent, like a newsletter form signup (CON-478): the welcome asks
+	 * Smaily to force the opt-in. Where contact sync does not send the
+	 * contact with the tick — the switch off, or a contact its mode leaves
+	 * out — the tick writes the contact first, as the form path does:
+	 * subscribed, with its language, to the language's account, so the
+	 * workflow can branch on the language. The welcome itself has the form
+	 * path's limits (enqueue_limited_welcome()); the contact write has none.
+	 *
+	 * @param array<string, mixed> $payload
+	 * @param string               $subscribe_entity Entity id of that contact write, '' for none.
+	 */
+	private function enqueue_tick_welcome( string $entity_id, array $payload, string $subscribe_entity ): void {
+		if ( isset( self::$welcomed[ strtolower( (string) $payload['email'] ) ] ) ) {
+			return;
+		}
+
+		if ( $subscribe_entity !== '' ) {
+			$contact = array(
+				'email'           => (string) $payload['email'],
+				'fields'          => array(),
+				'is_unsubscribed' => 0,
+			);
+			if ( isset( $payload['language'] ) ) {
+				$contact['language'] = $payload['language'];
+			}
+			$this->maybe_enqueue( self::EVENT_CONTACT_SYNC, $subscribe_entity, $contact );
+		}
+
+		$payload['force_opt_in'] = true;
+		$this->enqueue_limited_welcome( $entity_id, $payload );
 	}
 
 	/**
@@ -420,9 +479,10 @@ class HookHandler {
 
 	/**
 	 * A ticked checkout box (PRO-4093): welcome the contact the order path
-	 * sends — a guest, or anyone in checkout-only mode — and an account whose
-	 * tick the store keeps no record of. In consent mode an account's tick is
-	 * the consent record's change, which starts the welcome in
+	 * sends — a guest, or anyone in checkout-only mode — a guest the order
+	 * path does not send, with contact sync off (CON-510), and an account
+	 * whose tick the store keeps no record of. In consent mode an account's
+	 * tick is the consent record's change, which starts the welcome in
 	 * handle_newsletter_change().
 	 */
 	private function maybe_welcome_checkout_optin( \WC_Order $order, string $source ): void {
@@ -431,13 +491,15 @@ class HookHandler {
 		}
 
 		$customer_id = (int) $order->get_customer_id();
+		$user        = $customer_id > 0 ? get_userdata( $customer_id ) : false;
 		if ( $this->audience()->should_sync_order_email( $customer_id, true ) ) {
-			$user = $customer_id > 0 ? get_userdata( $customer_id ) : false;
 			if ( $user instanceof \WP_User ) {
 				$this->maybe_enqueue_welcome( $user, $source );
 			} else {
 				$this->maybe_enqueue_guest_welcome( $order, $source );
 			}
+		} elseif ( ! $user instanceof \WP_User ) {
+			$this->maybe_enqueue_guest_welcome( $order, $source, true );
 		}
 
 		$this->welcome_optins_without_record();
@@ -445,8 +507,9 @@ class HookHandler {
 
 	/**
 	 * Welcome the accounts record_newsletter_optin() noted in a mode that keeps
-	 * no consent record — when the contact sync sends them (legitimate
-	 * interest: yes; checkout-only: no, accounts are not contacts there).
+	 * no consent record. Where the contact sync does not send them (switched
+	 * off, or checkout-only, where accounts are not contacts) the welcome
+	 * subscribes them (CON-510).
 	 */
 	private function welcome_optins_without_record(): void {
 		if ( ! $this->is_enabled( self::OPTION_WELCOME_ENABLED, false ) ) {
@@ -458,8 +521,8 @@ class HookHandler {
 			unset( self::$optins_without_record[ $user_id ] );
 
 			$user = get_userdata( $user_id );
-			if ( $user instanceof \WP_User && $this->audience()->should_sync_user( $user ) ) {
-				$this->maybe_enqueue_welcome( $user, $source );
+			if ( $user instanceof \WP_User ) {
+				$this->maybe_enqueue_welcome( $user, $source, ! $this->audience()->should_sync_user( $user ) );
 			}
 		}
 	}
@@ -970,9 +1033,10 @@ class HookHandler {
 	 * unsubscribe between reconciles; only an actual opt-state transition does.
 	 *
 	 * An opt-in the shopper makes in the store (run_as_storefront_optin) also
-	 * starts the welcome, after the subscribe — in consent mode, and under
-	 * legitimate interest, where the contact sync sends every account
-	 * (PRO-4093).
+	 * starts the welcome, after the subscribe (PRO-4093) — whatever the
+	 * contact sync setting: where it sends no consent change (switched off,
+	 * or a mode without a consent record) the welcome writes the contact
+	 * itself when contact sync does not send it (CON-510).
 	 */
 	private function handle_newsletter_change( int $user_id, int $old_value, int $new_value ): void {
 		// The reconciler's own Smaily→WP write fires this hook — don't echo it
@@ -983,11 +1047,8 @@ class HookHandler {
 		if ( $old_value === $new_value || $this->gate_closed() ) {
 			return;
 		}
-		if ( ! ContactSyncMode::sync_enabled() ) {
-			return;
-		}
 
-		$consent_mode = $this->mode()->mode() === ContactSyncMode::MODE_CONSENT;
+		$consent_mode = ContactSyncMode::sync_enabled() && $this->mode()->mode() === ContactSyncMode::MODE_CONSENT;
 		$storefront   = self::$storefront_optin;
 		if ( ! $consent_mode && ( $new_value !== 1 || $storefront === null ) ) {
 			return;
@@ -1002,9 +1063,7 @@ class HookHandler {
 			// The record is still the old value here (the hook fires before the
 			// write), so this asks the mode alone — which only legitimate
 			// interest answers yes without an opt-in.
-			if ( $this->audience()->should_sync_user( $user ) ) {
-				$this->maybe_enqueue_welcome( $user, $storefront );
-			}
+			$this->maybe_enqueue_welcome( $user, $storefront, ! $this->audience()->should_sync_user( $user ) );
 			return;
 		}
 

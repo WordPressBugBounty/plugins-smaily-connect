@@ -14,6 +14,7 @@ defined( 'ABSPATH' ) || exit;
 use Smaily\Connect\DB\LegacyOrderDateIndex;
 use Smaily\Connect\Report\InstallationReport;
 use Smaily\Connect\Report\ReportBuilder;
+use Smaily\Connect\Smaily\ContactReconciler;
 use Smaily\Connect\Smaily\EventQueue;
 use Smaily\Connect\Smaily\NetworkAccounts;
 use Smaily\Connect\Smaily\PaymentReminderCheck;
@@ -25,6 +26,7 @@ use Smaily\Connect\Smaily\RecEngine\IngestQueue;
 use Smaily\Connect\Smaily\RecEngine\LoginMerge;
 use Smaily\Connect\Smaily\RecEngine\OrderFlusher;
 use Smaily\Connect\Smaily\RecEngine\PrivacyRequests;
+use Smaily\Connect\Smaily\RecEngine\StockAlertFlusher;
 
 /**
  * Runs on plugin deactivation.
@@ -70,6 +72,8 @@ final class Deactivation {
 		InstallationReport::AS_GROUP,
 		PaymentReminderCheck::AS_GROUP,
 		PrivacyRequests::AS_GROUP,
+		ContactReconciler::AS_GROUP,
+		StockAlertFlusher::AS_GROUP,
 	);
 
 	public static function run(): void {

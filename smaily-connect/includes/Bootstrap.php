@@ -22,7 +22,10 @@ use Smaily\Connect\Integrations\WooCommerce\GuestVisitorToken;
 use Smaily\Connect\Integrations\WooCommerce\HookHandler as WooHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\IdentityHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\LandingCapture;
+use Smaily\Connect\Integrations\WooCommerce\MembershipsHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\OrderHookHandler;
+use Smaily\Connect\Integrations\WooCommerce\StockAlertAccount;
+use Smaily\Connect\Integrations\WooCommerce\StockAlertButton;
 use Smaily\Connect\Integrations\WooCommerce\StorefrontBeacon;
 use Smaily\Connect\Integrations\WooCommerce\StorefrontRecommendations;
 use Smaily\Connect\Integrations\WooCommerce\TransactionalEmailHookHandler;
@@ -80,9 +83,13 @@ use Smaily\Connect\Smaily\RecEngine\HistoryConfig;
 use Smaily\Connect\Smaily\RecEngine\IngestFlusher;
 use Smaily\Connect\Smaily\RecEngine\IngestQueue;
 use Smaily\Connect\Smaily\RecEngine\LoginMerge;
+use Smaily\Connect\Smaily\RecEngine\MemberPriceGroups;
 use Smaily\Connect\Smaily\RecEngine\OrderFlusher;
 use Smaily\Connect\Smaily\RecEngine\OrderPayloadBuilder;
 use Smaily\Connect\Smaily\RecEngine\PrivacyRequests;
+use Smaily\Connect\Smaily\RecEngine\StockAlertFlusher;
+use Smaily\Connect\Smaily\RecEngine\StockAlertRequests;
+use Smaily\Connect\Smaily\RecEngine\StockAlerts;
 use Smaily\Connect\Smaily\TransactionalFlusher;
 use Smaily\Connect\Smaily\TransactionalGate;
 use Smaily\Connect\Smaily\TransactionalPayloadBuilder;
@@ -91,6 +98,7 @@ use Smaily\Connect\Smaily\TransactionalResend;
 use Smaily\Connect\Smaily\TransactionalStatus;
 use Smaily\Connect\Smaily\TransactionalSuppression;
 use Smaily\Connect\Smaily\WorkflowResolverInterface;
+use Smaily\Connect\Wizard\EnvDetector;
 
 /**
  * Singleton entry point invoked from smaily-connect.php.
@@ -153,6 +161,7 @@ final class Bootstrap {
 	private ?IngestFlusher $ingest_flusher                = null;
 	private ?CatalogRemoveFlusher $catalog_remove_flusher = null;
 	private ?CustomerPayloadBuilder $customer_builder     = null;
+	private ?MemberPriceGroups $member_price_groups       = null;
 	private ?CustomerFlusher $customer_flusher            = null;
 	private ?OrderPayloadBuilder $order_builder           = null;
 	private ?OrderFlusher $order_flusher                  = null;
@@ -166,6 +175,9 @@ final class Bootstrap {
 
 	/** @var array<string, Client> */
 	private array $smaily_clients = array();
+
+	/** @var array<int, StockAlerts> One per site (blog id). */
+	private array $stock_alerts = array();
 
 	public static function instance(): self {
 		if ( self::$instance === null ) {
@@ -234,6 +246,8 @@ final class Bootstrap {
 		// The engine's privacy requests (§9 deletion, §10 opt-out), paced to
 		// its limit of 10 a minute (CON-431).
 		add_action( PrivacyRequests::FLUSH_HOOK, array( $this, 'on_flush_privacy_requests' ) );
+		// Shoppers' back-in-stock requests and cancels (§6c, CON-360).
+		add_action( StockAlertFlusher::FLUSH_HOOK, array( $this, 'on_flush_stock_alert_queue' ) );
 
 		// smly_plus_contact_sync is the surviving legacy-bridge tick name
 		// (the callback no longer bridges to legacy hooks — F3-48.3).
@@ -242,6 +256,8 @@ final class Bootstrap {
 		// abandonment sweeper — the legacy status/email double pass is
 		// retired (PRO-1195). The cart flusher drains on its own hook below.
 		add_action( 'smly_plus_contact_sync', array( $this, 'on_contact_sync_tick' ) );
+		// The unsubscribe sync-back from Smaily, every 15 minutes (CON-511).
+		add_action( ContactReconciler::HOOK, array( $this, 'on_contact_reconcile' ) );
 		add_action( 'smly_plus_abandoned_cart', array( $this, 'on_abandoned_cart_tick' ) );
 		add_action( CartFlusher::FLUSH_HOOK, array( $this, 'on_flush_cart_queue' ) );
 
@@ -283,6 +299,10 @@ final class Bootstrap {
 			NetworkAccounts::register();
 		}
 
+		// The admin's kept store totals (CON-273): a change of the contact
+		// sync or the engine config deletes them, so the next page counts.
+		EnvDetector::register();
+
 		// Storefront browse-beacon enqueue (3.4.3). wp_enqueue_scripts is a
 		// front-end-only hook; StorefrontBeacon::enqueue() self-gates on
 		// connected + browse-tracking + WooCommerce active — and when browse
@@ -298,6 +318,12 @@ final class Bootstrap {
 		// beacon's browse-toggle/consent/ad-block path, so attribution works even
 		// when the JS beacon never runs. Self-gates on the engine connection.
 		( new LandingCapture( new RecEngineSettings() ) )->register();
+
+		// "Notify me when it's back" (§6c, CON-360): the product page's
+		// container and the texts' settings, and the My Account list. Both
+		// self-gate on the merchant's switch per request.
+		$this->stock_alert_button()->register();
+		( new StockAlertAccount( $this->stock_alerts(), new StockAlertRequests() ) )->register();
 
 		// GDPR rights for rec-engine personal data (3.8) — registers a WP
 		// Privacy API exporter (Art 15) + eraser (Art 17) so WordPress's own
@@ -640,13 +666,13 @@ final class Bootstrap {
 	 * ~contacts to `en` daily (F3-47). The legacy callback is left registered but
 	 * orphaned (dead, harmless; removed at the upstream merge).
 	 *
-	 * Instead the daily tick now: (1) mirrors Smaily marketing-consent back into
-	 * WP `user_newsletter` (consent mode only — ContactReconciler self-gates),
-	 * and (2) drives a mode-aware, resolver-correct contact refresh (the
-	 * audience-filtered BackfillJob from F3-48.1/.2). The abandoned-cart bridge
-	 * (on_abandoned_cart_tick) is unaffected.
+	 * Instead the daily tick drives a mode-aware, resolver-correct contact
+	 * refresh (the audience-filtered BackfillJob from F3-48.1/.2). The
+	 * Smaily -> WP marketing-consent mirror left this tick for its own
+	 * 15-minute action (on_contact_reconcile, CON-511). The abandoned-cart
+	 * bridge (on_abandoned_cart_tick) is unaffected.
 	 *
-	 * PRO-2287: both steps wait for the setup wizard, the same gate the live
+	 * PRO-2287: the refresh waits for the setup wizard, the same gate the live
 	 * checkout/registration sync uses (HookHandler::gate_closed). On a store
 	 * upgraded from 2.0.0 the legacy credentials carry over, so before the
 	 * wizard is confirmed this tick would otherwise call Smaily on a store the
@@ -660,20 +686,35 @@ final class Bootstrap {
 			return;
 		}
 
-		$this->run_contact_reconcile();
 		$this->maybe_start_contact_refresh();
 	}
 
 	/**
-	 * Pull the Smaily action-log deltas and mirror opt-in/opt-out into WP
-	 * (consent mode only), from every account contact sync keeps contacts in
-	 * — in the account-per-language mode each language's account too
-	 * (CON-471). Swallows API/credential errors per account so neither the
-	 * tick nor the other accounts fail — a missing connection just means
-	 * "nothing to reconcile yet".
+	 * AS callback for ContactReconciler::HOOK, every 15 minutes (CON-511):
+	 * pull the Smaily action-log deltas and mirror opt-in/opt-out into WP,
+	 * from every account contact sync keeps contacts in — in the
+	 * account-per-language mode each language's account too (CON-471).
+	 * Reads nothing before setup is finished, while both contact sync and
+	 * the welcome are switched off, outside the "Subscribers only" mode, or
+	 * while another run of it is still in progress. With contact sync off
+	 * and the welcome on, a newsletter tick still subscribes the shopper in
+	 * Smaily (CON-510), so an unsubscribe there must clear the store's
+	 * record, or the shopper could not subscribe from the store again
+	 * (CON-511 addendum, Erkki's decision). Swallows API/credential errors per
+	 * account so neither the run nor the other accounts fail — a missing
+	 * connection just means "nothing to reconcile yet"; a failed account
+	 * keeps its cursor and is read again on the next run.
 	 */
-	private function run_contact_reconcile(): void {
+	public function on_contact_reconcile(): void {
+		if ( ! SetupState::completed() || ( ! ContactSyncMode::sync_enabled() && ! WooHookHandler::automation_enabled( 'welcome' ) ) ) {
+			return;
+		}
+
 		$mode = new ContactSyncMode();
+		if ( ! $mode->reconciles() || $this->contact_reconcile_overlaps() ) {
+			return;
+		}
+
 		foreach ( ( new ContactAccount() )->distinct_accounts() as $account_key ) {
 			try {
 				$changed = ( new ContactReconciler( $this->smaily_client( $account_key ), $mode, $account_key ) )->reconcile();
@@ -690,6 +731,36 @@ final class Bootstrap {
 				);
 			}
 		}
+	}
+
+	/**
+	 * True while an earlier run of the sync-back is still in progress beside
+	 * this one (a second recurring copy, or a manual run from the Action
+	 * Scheduler screen): two runs reading from the same cursor could apply
+	 * an older opt-in after a newer opt-out. Action Scheduler sets the
+	 * running action to `in-progress`, so this run is one of them.
+	 */
+	private function contact_reconcile_overlaps(): bool {
+		if ( ! function_exists( 'as_get_scheduled_actions' ) ) {
+			return false;
+		}
+
+		$running = as_get_scheduled_actions(
+			array(
+				'hook'     => ContactReconciler::HOOK,
+				'group'    => ContactReconciler::AS_GROUP,
+				'status'   => 'in-progress', // ActionScheduler_Store::STATUS_RUNNING.
+				'per_page' => 2,
+			),
+			'ids'
+		);
+
+		if ( is_array( $running ) && count( $running ) > 1 ) {
+			\Smaily\Connect\Support\DebugLog::write( '[smaily-connect contact.reconcile] skipped: an earlier run is still in progress' );
+			return true;
+		}
+
+		return false;
 	}
 
 	/**
@@ -805,6 +876,11 @@ final class Bootstrap {
 		// in_stock and the engine keeps recommending it (found 2026-06-12).
 		// Same ($id, $status, $product) signature; the handler covers both.
 		add_action( 'woocommerce_variation_set_stock_status', array( $catalog, 'on_stock_change' ), 10, 3 );
+		// A product that can be ordered again closes its open back-in-stock
+		// requests in the store's copy, so My Account stops listing them
+		// (CON-516). Nothing is sent.
+		add_action( 'woocommerce_product_set_stock_status', array( $this->stock_alerts(), 'on_stock_change' ), 10, 3 );
+		add_action( 'woocommerce_variation_set_stock_status', array( $this->stock_alerts(), 'on_stock_change' ), 10, 3 );
 		// before_delete_post (not delete_post): the product is still loadable,
 		// so the handler can capture its removal key before it's gone. A HARD
 		// delete of a parent product goes to the engine as a §3b catalog.remove
@@ -838,6 +914,22 @@ final class Bootstrap {
 		add_action( 'woocommerce_save_account_details', array( $customer, 'on_save_account_details' ), 10, 1 );
 		add_action( 'added_user_meta', array( $customer, 'on_user_meta_changed' ), 10, 3 );
 		add_action( 'updated_user_meta', array( $customer, 'on_user_meta_changed' ), 10, 3 );
+
+		// WooCommerce Memberships price groups (CON-382): a membership change
+		// queues the customer again; a discount rule or plan change restarts
+		// the products import (and the customers import when the discount
+		// plans change). These hooks fire only with Memberships active.
+		$memberships = new MembershipsHookHandler( $customer, $this->rec_engine_settings(), array( $this, 'restart_rec_import' ) );
+		add_action( 'wc_memberships_user_membership_created', array( $memberships, 'on_membership_saved' ), 10, 2 );
+		add_action( 'wc_memberships_user_membership_saved', array( $memberships, 'on_membership_saved' ), 10, 2 );
+		add_action( 'wc_memberships_user_membership_status_changed', array( $memberships, 'on_membership_changed' ), 10, 1 );
+		add_action( 'wc_memberships_user_membership_deleted', array( $memberships, 'on_membership_changed' ), 10, 1 );
+		add_action( 'wc_memberships_user_membership_transferred', array( $memberships, 'on_membership_transferred' ), 10, 3 );
+		add_action( 'update_option_' . MembershipsHookHandler::RULES_OPTION, array( $memberships, 'on_rules_updated' ), 10, 2 );
+		add_action( 'add_option_' . MembershipsHookHandler::RULES_OPTION, array( $memberships, 'on_rules_added' ), 10, 2 );
+		add_action( 'transition_post_status', array( $memberships, 'on_plan_status' ), 10, 3 );
+		add_action( 'before_delete_post', array( $memberships, 'on_plan_deleted' ), 10, 1 );
+		add_action( 'update_option_wc_memberships_exclude_on_sale_products_from_member_discounts', array( $memberships, 'on_exclude_on_sale_changed' ), 10, 0 );
 
 		// Rec-engine order ingest (Phase 3.3-orders.3). Self-gates on
 		// is_connected(); enqueues on order-status changes whose mapped engine
@@ -1004,6 +1096,14 @@ final class Bootstrap {
 			as_schedule_recurring_action( time(), 60, TransactionalFlusher::FLUSH_HOOK, array(), TransactionalFlusher::AS_GROUP );
 		}
 
+		// The unsubscribe sync-back from Smaily (CON-511) — every 15 minutes,
+		// as in the other Smaily connectors. A store that updates gets it on
+		// the next `init`: the update runs Activation, which drops the
+		// verified marker.
+		if ( ! as_has_scheduled_action( ContactReconciler::HOOK, array(), ContactReconciler::AS_GROUP ) ) {
+			as_schedule_recurring_action( time(), ContactReconciler::INTERVAL_SECONDS, ContactReconciler::HOOK, array(), ContactReconciler::AS_GROUP );
+		}
+
 		// Abandonment sweep (PRO-1195) — the 15-min cadence Activation seeds;
 		// re-assert on init so a deactivate/reactivate that cancelled the
 		// recurring row restores it without a re-activation (the other
@@ -1039,6 +1139,12 @@ final class Bootstrap {
 		// the window or a 429 held back goes out once it may.
 		if ( ! as_has_scheduled_action( PrivacyRequests::FLUSH_HOOK, array(), PrivacyRequests::AS_GROUP ) ) {
 			as_schedule_recurring_action( time(), 60, PrivacyRequests::FLUSH_HOOK, array(), PrivacyRequests::AS_GROUP );
+		}
+
+		// Back-in-stock requests (§6c, CON-360) — every minute, so a parked
+		// retry drains and a guest's row is deleted after the answer.
+		if ( ! as_has_scheduled_action( StockAlertFlusher::FLUSH_HOOK, array(), StockAlertFlusher::AS_GROUP ) ) {
+			as_schedule_recurring_action( time(), 60, StockAlertFlusher::FLUSH_HOOK, array(), StockAlertFlusher::AS_GROUP );
 		}
 
 		// Nightly catalog manifest (§3c, PRO-3859) — daily, first run at the
@@ -1167,6 +1273,13 @@ final class Bootstrap {
 	 */
 	public function on_flush_order_queue(): void {
 		$this->order_flusher()->flush();
+	}
+
+	/**
+	 * Action Scheduler callback for smly_rec_flush_stock_alerts (CON-360).
+	 */
+	public function on_flush_stock_alert_queue(): void {
+		$this->stock_alert_flusher()->flush();
 	}
 
 	/**
@@ -1329,9 +1442,26 @@ final class Bootstrap {
 		return $this->ingest_queue;
 	}
 
+	/**
+	 * Restart a Campaign Intelligence import as the card's "Import now"
+	 * does — the state row from the start, its waiting batch replaced by
+	 * one that runs now, none added beside one that runs (CON-285). Used
+	 * when WooCommerce Memberships' discounts change (CON-382).
+	 */
+	public function restart_rec_import( string $job_type ): void {
+		$job = $this->make_backfill_job( $job_type );
+		if ( ! $job instanceof AbstractBackfillJob || Migrator::schema_failed() || ! function_exists( 'as_enqueue_async_action' ) || ! function_exists( 'as_has_scheduled_action' ) || ! function_exists( 'as_unschedule_all_actions' ) ) {
+			return;
+		}
+		if ( $job->start() === 0 ) {
+			return;
+		}
+		AbstractBackfillJob::replace_tick_chain( $job_type );
+	}
+
 	public function catalog_payload_builder(): CatalogPayloadBuilder {
 		if ( $this->catalog_builder === null ) {
-			$this->catalog_builder = new CatalogPayloadBuilder( $this->multilingual_detector() );
+			$this->catalog_builder = new CatalogPayloadBuilder( $this->multilingual_detector(), $this->member_price_groups() );
 		}
 
 		return $this->catalog_builder;
@@ -1418,6 +1548,48 @@ final class Bootstrap {
 			$this->profiling_consent(),
 			static function () use ( $bootstrap ): RecEngineClient {
 				return $bootstrap->rec_client( 1, StorefrontRecommendations::TIMEOUT_SECONDS );
+			}
+		);
+	}
+
+	/**
+	 * "Notify me when it's back" (§6c, CON-360). Its §12 read runs in a
+	 * shopper's background request: one attempt, StockAlerts::TIMEOUT_SECONDS.
+	 * One per site, shared by the button, the account page and the route.
+	 */
+	public function stock_alerts(): StockAlerts {
+		$site = get_current_blog_id();
+		if ( ! isset( $this->stock_alerts[ $site ] ) ) {
+			$bootstrap = $this;
+
+			$this->stock_alerts[ $site ] = new StockAlerts(
+				$this->rec_engine_settings(),
+				$this->ingest_queue(),
+				new StockAlertRequests(),
+				$this->customer_scope(),
+				static function () use ( $bootstrap ): RecEngineClient {
+					return $bootstrap->rec_client( 1, StockAlerts::TIMEOUT_SECONDS );
+				}
+			);
+		}
+
+		return $this->stock_alerts[ $site ];
+	}
+
+	public function stock_alert_button(): StockAlertButton {
+		return new StockAlertButton( $this->stock_alerts() );
+	}
+
+	public function stock_alert_flusher(): StockAlertFlusher {
+		$bootstrap = $this;
+
+		return new StockAlertFlusher(
+			$this->ingest_queue(),
+			$this->customer_payload_builder(),
+			new StockAlertRequests(),
+			$this->rec_engine_settings(),
+			static function () use ( $bootstrap ): RecEngineClient {
+				return $bootstrap->rec_client();
 			}
 		);
 	}
@@ -1517,10 +1689,22 @@ final class Bootstrap {
 
 	public function customer_payload_builder(): CustomerPayloadBuilder {
 		if ( $this->customer_builder === null ) {
-			$this->customer_builder = new CustomerPayloadBuilder();
+			$this->customer_builder = new CustomerPayloadBuilder( null, $this->member_price_groups() );
 		}
 
 		return $this->customer_builder;
+	}
+
+	/**
+	 * The one WooCommerce Memberships price-group reader (CON-382) both
+	 * payload builders share, so they read the plans once.
+	 */
+	public function member_price_groups(): MemberPriceGroups {
+		if ( $this->member_price_groups === null ) {
+			$this->member_price_groups = new MemberPriceGroups();
+		}
+
+		return $this->member_price_groups;
 	}
 
 	public function customer_flusher(): CustomerFlusher {
