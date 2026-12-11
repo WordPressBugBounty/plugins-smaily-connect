@@ -606,6 +606,14 @@ class BackfillEndpoint {
 			);
 		}
 
+		// The contact import closes its cancelled run itself.
+		if ( $job_type === BackfillJob::BACKFILL_TYPE && is_int( $updated ) && $updated > 0 ) {
+			$job = ( $this->job_factory )( $job_type );
+			if ( $job instanceof BackfillJob ) {
+				$job->on_cancelled();
+			}
+		}
+
 		// The merchant stopped an import: the imports a connection started
 		// one after another stop with it (CON-247).
 		if ( $job_type !== BackfillJob::BACKFILL_TYPE && $this->on_engine_cancel !== null ) {

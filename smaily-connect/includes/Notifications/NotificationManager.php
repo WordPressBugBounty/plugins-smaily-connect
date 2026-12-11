@@ -21,6 +21,7 @@ use Smaily\Connect\Migration\FormWorkflowAdoption;
 use Smaily\Connect\REST\BeaconEndpoint;
 use Smaily\Connect\Report\ConnectionHealth;
 use Smaily\Connect\Report\ReportBuilder;
+use Smaily\Connect\Settings\CredentialSet;
 use Smaily\Connect\Settings\RecEngineSettings;
 use Smaily\Connect\Smaily\Client as SmailyClient;
 use Smaily\Connect\Smaily\EventQueue;
@@ -100,6 +101,16 @@ final class NotificationManager {
 	/** A closed Campaign Intelligence banner returns after this (CON-350). */
 	public const CI_BANNER_DISMISS_COOLDOWN = 30 * DAY_IN_SECONDS;
 
+	/**
+	 * Banner key: the AI assistant invitation on the plugin's Dashboard
+	 * (CON-389). Closed per user and for good — "Connect" and "Not now"
+	 * both close it; the "AI assistant" menu item stays.
+	 */
+	public const MCP_BANNER_KEY = 'mcp_invitation';
+
+	/** User meta: the banners this user closed, key => when (CON-389). */
+	public const USER_META_DISMISSED = 'smly_dismissed_banners';
+
 	/** The stylesheet of the Smaily invitation banner on the Dashboard (CON-351). */
 	public const BANNER_STYLE_HANDLE = 'smaily-connect-banner';
 
@@ -150,6 +161,14 @@ final class NotificationManager {
 
 	/** invitation_due()'s answer for this request: the enqueue and the render both ask (null = not asked yet). */
 	private ?bool $invitation_due = null;
+
+	/**
+	 * The connected Smaily marketing account for this request (false = not
+	 * asked yet): the invitation, the boot banners and the menu all ask.
+	 *
+	 * @var CredentialSet|false|null
+	 */
+	private static $smaily_account = false;
 
 	/**
 	 * @param callable():RecEngineClient $client_factory Lazily builds a connected
@@ -505,8 +524,7 @@ final class NotificationManager {
 			return false;
 		}
 
-		$this->report_builder = $this->report_builder ?? new ReportBuilder();
-		$this->invitation_due = $this->report_builder->main_credentials() === null;
+		$this->invitation_due = ! self::smaily_account_connected( $this->report_builder );
 
 		return $this->invitation_due;
 	}
@@ -605,17 +623,19 @@ final class NotificationManager {
 	 * emitted into the boot payload as `banners`:
 	 *
 	 *   - smailyAccountConnected: a Smaily marketing account is connected
-	 *     (the invitation's own rule, ReportBuilder::main_credentials());
+	 *     (the invitation's own rule, smaily_account_connected());
 	 *   - smailyPlanBlocked: that account's last Smaily answer was 227 —
 	 *     its package has no API access (ConnectionHealth's stored code);
 	 *   - smailyLoginUrl: the account's own Smaily address, '' without one;
 	 *   - ciBannerDismissed: the Settings-top Campaign Intelligence banner
-	 *     was closed in the last 30 days.
+	 *     was closed in the last 30 days;
+	 *   - mcpBannerDismissed: the signed-in user closed the AI assistant
+	 *     invitation (CON-389).
 	 *
-	 * @return array{smailyAccountConnected: bool, smailyPlanBlocked: bool, smailyLoginUrl: string, ciBannerDismissed: bool}
+	 * @return array{smailyAccountConnected: bool, smailyPlanBlocked: bool, smailyLoginUrl: string, ciBannerDismissed: bool, mcpBannerDismissed: bool}
 	 */
 	public static function banner_boot( ?ReportBuilder $report_builder = null, ?ConnectionHealth $health = null ): array {
-		$main      = ( $report_builder ?? new ReportBuilder() )->main_credentials();
+		$main = self::smaily_account( $report_builder );
 		// main_credentials() returns only a set whose lower-cased, trimmed
 		// subdomain matches ReportBuilder's subdomain pattern.
 		$subdomain = $main !== null ? strtolower( trim( $main->subdomain ) ) : '';
@@ -627,6 +647,7 @@ final class NotificationManager {
 			'smailyPlanBlocked'      => $code === RefusalReason::PLAN_BLOCKED,
 			'smailyLoginUrl'         => $subdomain !== '' ? 'https://' . $subdomain . '.sendsmaily.net/' : '',
 			'ciBannerDismissed'      => self::was_dismissed( self::CI_BANNER_KEY, $dismissed, time(), self::CI_BANNER_DISMISS_COOLDOWN ),
+			'mcpBannerDismissed'     => self::user_dismissed( self::MCP_BANNER_KEY ),
 		);
 	}
 
@@ -868,6 +889,67 @@ final class NotificationManager {
 		$dismissed         = (array) get_option( self::OPTION_DISMISSED, array() );
 		$dismissed[ $key ] = time();
 		update_option( self::OPTION_DISMISSED, $dismissed, false );
+	}
+
+	/**
+	 * Close an admin-bundle banner (NoticesEndpoint): the AI assistant
+	 * invitation for the signed-in user only (CON-389), any other key for
+	 * the store.
+	 */
+	public static function dismiss_banner( string $key ): void {
+		if ( $key === self::MCP_BANNER_KEY ) {
+			self::record_user_dismissal( $key );
+		} else {
+			self::record_dismissal( $key );
+		}
+	}
+
+	/**
+	 * Stamp a banner closed for the signed-in user only (CON-389) — through
+	 * dismiss_banner(). Nothing without a signed-in user.
+	 */
+	public static function record_user_dismissal( string $key ): void {
+		$user_id = get_current_user_id();
+		if ( $key === '' || $user_id <= 0 ) {
+			return;
+		}
+		$dismissed         = get_user_meta( $user_id, self::USER_META_DISMISSED, true );
+		$dismissed         = is_array( $dismissed ) ? $dismissed : array();
+		$dismissed[ $key ] = time();
+		update_user_meta( $user_id, self::USER_META_DISMISSED, $dismissed );
+	}
+
+	/**
+	 * Whether a Smaily marketing account is connected — the one rule the
+	 * invitation, the boot banners and the "AI assistant" menu item ask
+	 * (ReportBuilder::main_credentials()), decided once per request.
+	 */
+	public static function smaily_account_connected( ?ReportBuilder $report_builder = null ): bool {
+		return self::smaily_account( $report_builder ) !== null;
+	}
+
+	/** Forget this request's answer — a test that changes the credentials mid-process calls it. */
+	public static function forget_smaily_account(): void {
+		self::$smaily_account = false;
+	}
+
+	/** The connected Smaily marketing account, read once per request; null without one. */
+	private static function smaily_account( ?ReportBuilder $report_builder ): ?CredentialSet {
+		if ( self::$smaily_account === false ) {
+			self::$smaily_account = ( $report_builder ?? new ReportBuilder() )->main_credentials();
+		}
+
+		return self::$smaily_account;
+	}
+
+	/** Whether the signed-in user closed this banner (CON-389); it stays closed. */
+	public static function user_dismissed( string $key ): bool {
+		$user_id = get_current_user_id();
+		if ( $user_id <= 0 ) {
+			return false;
+		}
+		$dismissed = get_user_meta( $user_id, self::USER_META_DISMISSED, true );
+		return is_array( $dismissed ) && isset( $dismissed[ $key ] );
 	}
 
 	/** @param array<string, mixed> $notice */

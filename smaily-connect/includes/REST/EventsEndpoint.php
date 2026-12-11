@@ -15,6 +15,7 @@ defined( 'ABSPATH' ) || exit;
 // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange, WordPress.DB.PreparedSQLPlaceholders.UnquotedComplexPlaceholder, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Custom plugin tables: interpolated values are $wpdb->prepare()d (dynamic IN() lists build placeholder strings); object-cache is N/A for a write-through queue / cleanup / DDL path.
 
 use Smaily\Connect\Constants;
+use Smaily\Connect\DB\QueueJanitor;
 use Smaily\Connect\Integrations\WooCommerce\HookHandler;
 use Smaily\Connect\Notifications\NotificationManager;
 use Smaily\Connect\Smaily\CartFlusher;
@@ -185,6 +186,8 @@ class EventsEndpoint {
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
+		$janitor = new QueueJanitor();
+
 		return new WP_REST_Response(
 			array(
 				'events'     => $this->shape_rows( is_array( $rows ) ? $rows : array() ),
@@ -193,6 +196,12 @@ class EventsEndpoint {
 				'per_page'   => $per_page,
 				// The one count of both queues the Dashboard and the health notice use too (CON-464).
 				'failed_24h' => NotificationManager::failed_last_24h(),
+				// How long the janitor keeps the rows — the heading says it
+				// (CON-521); both values are filterable.
+				'retention'  => array(
+					'sent_days'   => $janitor->sent_retention_days(),
+					'failed_days' => $janitor->failed_retention_days(),
+				),
 			),
 			200
 		);
@@ -669,6 +678,9 @@ class EventsEndpoint {
 			}
 		}
 
+		// One decode of the stored exchange for every question asked of it.
+		$response = EventQueue::decode_response( (string) ( $row['last_response'] ?? '' ) );
+
 		return array(
 			'id'                    => isset( $row['id'] ) ? (int) $row['id'] : 0,
 			'source'                => isset( $row['source'] ) ? (string) $row['source'] : '',
@@ -684,14 +696,17 @@ class EventsEndpoint {
 			// PRO-2372: a reminder withdrawn because the shopper bought first
 			// is terminal-marked `sent` like any other skip; the merchant
 			// must read "cancelled" on the row without opening Details.
-			'cancelled'             => EventQueue::is_cancelled_response( (string) ( $row['last_response'] ?? '' ) ),
+			'cancelled'             => EventQueue::is_cancelled_response( $response ),
 			// PRO-4091: a confirmation that could not go out is stored `sent`
 			// like every terminal skip; the row must read "skipped" and say
 			// why. '' on every other row.
-			'skip_reason'           => EventQueue::skip_reason( (string) ( $row['last_response'] ?? '' ) ),
+			'skip_reason'           => EventQueue::skip_reason( $response ),
+			// CON-521: a contact refresh's or import's summary — its result,
+			// times and counts; null on every other row.
+			'summary'               => EventQueue::run_summary( $response ),
 			// PRO-4098: every row skipped for good, from either queue, with
 			// or without a reason, reads "skipped" — not "sent".
-			'skipped'               => self::is_skipped( (string) ( $row['status'] ?? '' ), (string) ( $row['last_response'] ?? '' ) ),
+			'skipped'               => self::is_skipped( (string) ( $row['status'] ?? '' ), $response ),
 			// PRO-4095, CON-328: a follow-up email or payment reminder
 			// waiting for its delay — when it will be sent (UTC), '' on
 			// every other row.
@@ -713,8 +728,10 @@ class EventsEndpoint {
 	 * terminal and never retried — with a `skipped` outcome, so nothing was
 	 * sent. Every terminal skip in both queues records that outcome. A failed
 	 * row stays failed.
+	 *
+	 * @param string|array<mixed> $last_response The stored JSON, or EventQueue::decode_response() of it.
 	 */
-	public static function is_skipped( string $status, string $last_response ): bool {
+	public static function is_skipped( string $status, string|array $last_response ): bool {
 		return $status === EventQueue::STATUS_SENT
 			&& self::stored_outcome( $last_response ) === EventQueue::OUTCOME_SKIPPED;
 	}
@@ -729,11 +746,15 @@ class EventsEndpoint {
 			&& in_array( self::stored_outcome( $last_response ), self::NOTHING_SENT_OUTCOMES, true );
 	}
 
-	/** The `outcome` a stored `last_response` records, '' when it records none. */
-	private static function stored_outcome( string $last_response ): string {
-		$decoded = json_decode( $last_response, true );
+	/**
+	 * The `outcome` a stored `last_response` records, '' when it records none.
+	 *
+	 * @param string|array<mixed> $last_response The stored JSON, or EventQueue::decode_response() of it.
+	 */
+	private static function stored_outcome( string|array $last_response ): string {
+		$decoded = is_array( $last_response ) ? $last_response : EventQueue::decode_response( $last_response );
 
-		return is_array( $decoded ) && is_string( $decoded['outcome'] ?? null ) ? $decoded['outcome'] : '';
+		return is_string( $decoded['outcome'] ?? null ) ? $decoded['outcome'] : '';
 	}
 
 	/**

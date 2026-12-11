@@ -23,6 +23,7 @@ use Smaily\Connect\Integrations\WooCommerce\HookHandler as WooHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\IdentityHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\LandingCapture;
 use Smaily\Connect\Integrations\WooCommerce\MembershipsHookHandler;
+use Smaily\Connect\Integrations\WooCommerce\TaxSettingsHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\OrderHookHandler;
 use Smaily\Connect\Integrations\WooCommerce\StockAlertAccount;
 use Smaily\Connect\Integrations\WooCommerce\StockAlertButton;
@@ -59,6 +60,7 @@ use Smaily\Connect\Smaily\BackfillJobInterface;
 use Smaily\Connect\Smaily\ContactAccount;
 use Smaily\Connect\Smaily\ContactReconciler;
 use Smaily\Connect\Smaily\ContactSyncMode;
+use Smaily\Connect\Smaily\OptOutMemory;
 use Smaily\Connect\Smaily\RecEngine\Backfill\CatalogBackfillJob;
 use Smaily\Connect\Smaily\RecEngine\Backfill\CatalogImportOnConnect;
 use Smaily\Connect\Smaily\RecEngine\Backfill\CustomerBackfillJob;
@@ -227,6 +229,12 @@ final class Bootstrap {
 		// when Action Scheduler's runner cycle fires.
 		add_action( EventQueue::FLUSH_HOOK, array( $this, 'on_flush_event_queue' ) );
 		add_action( 'smly_plus_retry_failed_events', array( $this, 'on_flush_event_queue' ) );
+
+		// CON-520, pre-3.31.0 audit L3: a deleted or re-addressed customer's
+		// Smaily opt-out stays held back under its address.
+		add_action( 'delete_user', array( OptOutMemory::class, 'on_user_deleted' ), 10, 1 );
+		add_action( 'wpmu_delete_user', array( OptOutMemory::class, 'on_user_deleted' ), 10, 1 );
+		add_action( 'profile_update', array( OptOutMemory::class, 'on_profile_update' ), 10, 2 );
 
 		// Rec-engine ingest flush (catalog/customers/orders). IngestQueue
 		// enqueues a one-off flush per change; the recurring schedule below
@@ -694,13 +702,14 @@ final class Bootstrap {
 	 * pull the Smaily action-log deltas and mirror opt-in/opt-out into WP,
 	 * from every account contact sync keeps contacts in — in the
 	 * account-per-language mode each language's account too (CON-471).
-	 * Reads nothing before setup is finished, while both contact sync and
-	 * the welcome are switched off, outside the "Subscribers only" mode, or
-	 * while another run of it is still in progress. With contact sync off
-	 * and the welcome on, a newsletter tick still subscribes the shopper in
-	 * Smaily (CON-510), so an unsubscribe there must clear the store's
-	 * record, or the shopper could not subscribe from the store again
-	 * (CON-511 addendum, Erkki's decision). Swallows API/credential errors per
+	 * Every contact sync mode reads it: an unsubscribe or delete in Smaily
+	 * is remembered in each one (OptOutMemory, CON-520). Reads nothing
+	 * before setup is finished, while both contact sync and the welcome are
+	 * switched off, or while another run of it is still in progress. With
+	 * contact sync off and the welcome on, a newsletter tick still
+	 * subscribes the shopper in Smaily (CON-510), so an unsubscribe there
+	 * must clear the store's record, or the shopper could not subscribe from
+	 * the store again (CON-511 addendum, Erkki's decision). Swallows API/credential errors per
 	 * account so neither the run nor the other accounts fail — a missing
 	 * connection just means "nothing to reconcile yet"; a failed account
 	 * keeps its cursor and is read again on the next run.
@@ -710,10 +719,11 @@ final class Bootstrap {
 			return;
 		}
 
-		$mode = new ContactSyncMode();
-		if ( ! $mode->reconciles() || $this->contact_reconcile_overlaps() ) {
+		if ( $this->contact_reconcile_overlaps() ) {
 			return;
 		}
+
+		$mode = new ContactSyncMode();
 
 		foreach ( ( new ContactAccount() )->distinct_accounts() as $account_key ) {
 			try {
@@ -724,10 +734,13 @@ final class Bootstrap {
 					);
 				}
 			} catch ( \Throwable $e ) {
-				// The error type, its code and where it was thrown — never its text,
-				// which can carry a contact's data (CON-301).
+				// The error type, its code, Smaily's code when it refused the read
+				// (CON-522) and where it was thrown — never its text, which can
+				// carry a contact's data (CON-301).
+				$smaily_code = $e instanceof \Smaily\Connect\Smaily\ApiException ? $e->smaily_code() : null;
 				\Smaily\Connect\Support\DebugLog::write(
 					'[smaily-connect contact.reconcile] skipped account ' . $account_key . ': ' . \Smaily\Connect\Support\DebugLog::where_with_code( $e )
+					. ( $smaily_code !== null ? ' smaily_code=' . $smaily_code : '' )
 				);
 			}
 		}
@@ -930,6 +943,14 @@ final class Bootstrap {
 		add_action( 'transition_post_status', array( $memberships, 'on_plan_status' ), 10, 3 );
 		add_action( 'before_delete_post', array( $memberships, 'on_plan_deleted' ), 10, 1 );
 		add_action( 'update_option_wc_memberships_exclude_on_sale_products_from_member_discounts', array( $memberships, 'on_exclude_on_sale_changed' ), 10, 0 );
+
+		// A change of how the shop enters or shows prices, or taxes switched
+		// on or off, re-sends every catalogue price on the new basis (CON-518,
+		// pre-3.31.0 audit CQ L2).
+		$tax_settings = new TaxSettingsHookHandler( $this->rec_engine_settings(), array( $this, 'restart_rec_import' ) );
+		foreach ( TaxSettingsHookHandler::OPTIONS as $tax_option ) {
+			add_action( 'update_option_' . $tax_option, array( $tax_settings, 'on_tax_option_updated' ), 10, 3 );
+		}
 
 		// Rec-engine order ingest (Phase 3.3-orders.3). Self-gates on
 		// is_connected(); enqueues on order-status changes whose mapped engine
@@ -1446,17 +1467,20 @@ final class Bootstrap {
 	 * Restart a Campaign Intelligence import as the card's "Import now"
 	 * does — the state row from the start, its waiting batch replaced by
 	 * one that runs now, none added beside one that runs (CON-285). Used
-	 * when WooCommerce Memberships' discounts change (CON-382).
+	 * when WooCommerce Memberships' discounts change (CON-382) and once on
+	 * the update that sends prices on the shop's tax basis (CON-518).
+	 * Whether the import started.
 	 */
-	public function restart_rec_import( string $job_type ): void {
+	public function restart_rec_import( string $job_type ): bool {
 		$job = $this->make_backfill_job( $job_type );
 		if ( ! $job instanceof AbstractBackfillJob || Migrator::schema_failed() || ! function_exists( 'as_enqueue_async_action' ) || ! function_exists( 'as_has_scheduled_action' ) || ! function_exists( 'as_unschedule_all_actions' ) ) {
-			return;
+			return false;
 		}
 		if ( $job->start() === 0 ) {
-			return;
+			return false;
 		}
 		AbstractBackfillJob::replace_tick_chain( $job_type );
+		return true;
 	}
 
 	public function catalog_payload_builder(): CatalogPayloadBuilder {
