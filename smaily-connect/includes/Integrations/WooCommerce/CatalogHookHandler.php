@@ -97,7 +97,7 @@ class CatalogHookHandler {
 	public const EVENT_CATALOG_DELETE = 'catalog.delete';
 	public const EVENT_CATALOG_REMOVE = 'catalog.remove';
 
-	/** @var array<string, bool> per-request dedupe keyed by "{event}:{product_id}". */
+	/** @var array<string, bool> per-request dedupe keyed by "{event}:{product_id}", and enqueue_sync()'s "sync:{decision}:{product_id}:{children}". */
 	private static array $seen = array();
 
 	private IngestQueue $queue;
@@ -144,6 +144,60 @@ class CatalogHookHandler {
 		// The saved post counts too: a published translation of a draft
 		// canonical stands in for it, as in the catalog import (PRO-3884).
 		$this->enqueue_sync( $product, $this->post_status( $post_id ) === 'publish' || $this->is_published( $product ) );
+	}
+
+	/**
+	 * woocommerce_update_product fires ($id, $product) on every WooCommerce
+	 * save of a product, also one that writes no post fields and so fires no
+	 * save_post_product — a scheduled sale starting or ending sets only the
+	 * price (CON-527). It queues what a save of the product queues. An admin
+	 * save fires both hooks; the per-request dedupe keeps it at one row per
+	 * unit, and the trash guard in on_save_product still holds.
+	 *
+	 * @param int|string             $product_id
+	 * @param \WC_Product|null|mixed $product
+	 */
+	public function on_update_product( $product_id, $product = null ): void {
+		$this->on_save_product( (int) $product_id );
+	}
+
+	/**
+	 * woocommerce_update_product_variation fires ($id, $variation) on every
+	 * WooCommerce save of a variation — a checkout's stock update of each
+	 * sold variation with managed stock, a scheduled sale starting or
+	 * ending (CON-527). It queues that variation's own row only (3.32.0
+	 * audit CQ L1), decided by its variable product as a save of it would
+	 * be: nothing while the product is trashed or an auto-draft, the
+	 * removal while it is not published. A translation queues its canonical
+	 * variation. A save of the variable product itself still queues every
+	 * variation (on_update_product(), on_save_product()).
+	 *
+	 * @param int|string             $variation_id
+	 * @param \WC_Product|null|mixed $variation
+	 */
+	public function on_update_variation( $variation_id, $variation = null ): void {
+		if ( ! $this->gate_open() ) {
+			return;
+		}
+		$id    = (int) $variation_id;
+		$saved = $variation instanceof \WC_Product ? $variation : $this->get_product( $id );
+		if ( $saved === null || (int) $saved->get_parent_id() <= 0 ) {
+			return;
+		}
+		$status = $this->post_status( (int) $saved->get_parent_id() );
+		if ( $status === 'trash' || $status === 'auto-draft' ) {
+			return;
+		}
+		$unit = $this->canonical_product( $id );
+		if ( $unit === null ) {
+			return;
+		}
+		// A published translation of a draft canonical stands in for it, as in on_save_product().
+		if ( $status === 'publish' || $this->is_published( $unit ) ) {
+			$this->enqueue_upsert( $unit );
+		} else {
+			$this->enqueue_delete( $unit );
+		}
 	}
 
 	/**
@@ -308,6 +362,15 @@ class CatalogHookHandler {
 	 * goes out as the in_stock=false removal (PRO-3884).
 	 */
 	private function enqueue_sync( \WC_Product $product, bool $published ): void {
+		// One request can sync the same product more than once (its save
+		// and update hooks, a stock hook): each loaded every variation
+		// (expand()) only for the per-unit check to skip them all. The same
+		// product, decision and variations already queued in this request
+		// queue nothing new, so stop before expand() (CON-527).
+		$children = $product->is_type( 'variable' ) ? $product->get_children() : array();
+		if ( $this->already_seen( $published ? 'sync:publish' : 'sync:remove', $product->get_id() . ':' . implode( ',', $children ) ) ) {
+			return;
+		}
 		foreach ( $this->builder->expand( $product ) as $unit ) {
 			if ( $published ) {
 				$this->enqueue_upsert( $unit );

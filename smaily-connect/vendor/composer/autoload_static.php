@@ -4,7 +4,7 @@
 
 namespace Composer\Autoload;
 
-class ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef
+class ComposerStaticInit187ef8913ce1d91ce8c41ecd72da5e95
 {
     public static $prefixLengthsPsr4 = array (
         'S' =>
@@ -50,6 +50,7 @@ class ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef
         'Smaily\\Connect\\Integrations\\WooCommerce\\TransactionalEmailHookHandler' => __DIR__ . '/../..' . '/includes/Integrations/WooCommerce/TransactionalEmailHookHandler.php',
         'Smaily\\Connect\\Migration\\FormWorkflowAdoption' => __DIR__ . '/../..' . '/includes/Migration/FormWorkflowAdoption.php',
         'Smaily\\Connect\\Migration\\LegacyCartDrain' => __DIR__ . '/../..' . '/includes/Migration/LegacyCartDrain.php',
+        'Smaily\\Connect\\Migration\\OptOutTableMove' => __DIR__ . '/../..' . '/includes/Migration/OptOutTableMove.php',
         'Smaily\\Connect\\Migration\\RetiredTables' => __DIR__ . '/../..' . '/includes/Migration/RetiredTables.php',
         'Smaily\\Connect\\Migration\\WPCronAuditor' => __DIR__ . '/../..' . '/includes/Migration/WPCronAuditor.php',
         'Smaily\\Connect\\Multilingual\\DetectorFactory' => __DIR__ . '/../..' . '/includes/Multilingual/DetectorFactory.php',
@@ -118,6 +119,8 @@ class ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef
         'Smaily\\Connect\\Smaily\\Flusher' => __DIR__ . '/../..' . '/includes/Smaily/Flusher.php',
         'Smaily\\Connect\\Smaily\\NetworkAccounts' => __DIR__ . '/../..' . '/includes/Smaily/NetworkAccounts.php',
         'Smaily\\Connect\\Smaily\\OptOutMemory' => __DIR__ . '/../..' . '/includes/Smaily/OptOutMemory.php',
+        'Smaily\\Connect\\Smaily\\OptOutReadException' => __DIR__ . '/../..' . '/includes/Smaily/OptOutReadException.php',
+        'Smaily\\Connect\\Smaily\\OptOutStore' => __DIR__ . '/../..' . '/includes/Smaily/OptOutStore.php',
         'Smaily\\Connect\\Smaily\\PaymentReminderCheck' => __DIR__ . '/../..' . '/includes/Smaily/PaymentReminderCheck.php',
         'Smaily\\Connect\\Smaily\\ProductMatrixBuilder' => __DIR__ . '/../..' . '/includes/Smaily/ProductMatrixBuilder.php',
         'Smaily\\Connect\\Smaily\\RecEngine\\AbstractD6Flusher' => __DIR__ . '/../..' . '/includes/Smaily/RecEngine/AbstractD6Flusher.php',
@@ -185,9 +188,9 @@ class ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef
     public static function getInitializer(ClassLoader $loader)
     {
         return \Closure::bind(function () use ($loader) {
-            $loader->prefixLengthsPsr4 = ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef::$prefixLengthsPsr4;
-            $loader->prefixDirsPsr4 = ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef::$prefixDirsPsr4;
-            $loader->classMap = ComposerStaticInitc9bd3d1d72511ce8fa30a9390fed4aef::$classMap;
+            $loader->prefixLengthsPsr4 = ComposerStaticInit187ef8913ce1d91ce8c41ecd72da5e95::$prefixLengthsPsr4;
+            $loader->prefixDirsPsr4 = ComposerStaticInit187ef8913ce1d91ce8c41ecd72da5e95::$prefixDirsPsr4;
+            $loader->classMap = ComposerStaticInit187ef8913ce1d91ce8c41ecd72da5e95::$classMap;
 
         }, null, ClassLoader::class);
     }
