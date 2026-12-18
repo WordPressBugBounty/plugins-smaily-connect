@@ -28,7 +28,9 @@ use Smaily\Connect\Migration\OptOutTableMove;
  * address, so a record writes one row and a check reads one row. A
  * contact sync of a remembered address goes to Smaily only when it
  * unsubscribes the contact (`is_unsubscribed` 1): holds_back() is the one
- * rule the Flusher and the contact import ask.
+ * rule the Flusher and the contact import ask. The same record deletes the
+ * address's open back-in-stock requests as a guest (StockAlertGuests,
+ * CON-515).
  *
  * The person's own new consent forgets it: an opt-in in the store — the
  * checkout, registration or My Account box, or a newsletter form
@@ -106,6 +108,14 @@ final class OptOutMemory {
 		}
 		$forget = array_keys( $forget );
 
+		// The store keeps a guest's back-in-stock request only for an address
+		// Smaily holds as subscribed (CON-515, 3.33.0 audit L2).
+		$opted_out = array_map( 'strval', array_keys( array_filter( $latest ) ) );
+		$guests    = $opted_out !== array() ? StockAlertGuests::when_ready() : null;
+		if ( $guests !== null ) {
+			$guests->delete_open_for_addresses( $opted_out );
+		}
+
 		// The deletes run before the inserts: an address forgotten and then
 		// remembered in one call ends remembered without its suppression flag.
 		if ( OptOutStore::ready() ) {
@@ -161,11 +171,19 @@ final class OptOutMemory {
 	 * address in the suppression list.
 	 *
 	 * @return bool Whether a dated record was removed.
+	 *
+	 * @throws OptOutReadException When the table cannot be read — before
+	 *                             anything changes (CON-529): the eraser
+	 *                             reports the record retained, and a
+	 *                             rerun of the erasure removes it.
 	 */
 	public static function erase( string $email, int $user_id = 0 ): bool {
 		$key   = self::key( $email );
 		$ready = OptOutStore::ready();
 		$row   = $ready ? OptOutStore::row( $key ) : null;
+		if ( $row === false ) {
+			throw new OptOutReadException();
+		}
 
 		// Every call runs: none may be skipped by a short-circuit.
 		$in_row    = is_array( $row ) && $row['opted_out_at'] > 0;
@@ -192,7 +210,11 @@ final class OptOutMemory {
 		return $dated;
 	}
 
-	/** When the store read the unsubscribe or delete of this address; 0 when it remembers none. */
+	/**
+	 * When the store read the unsubscribe or delete of this address; 0 when it remembers none.
+	 *
+	 * @throws OptOutReadException When the table cannot be read (CON-529).
+	 */
 	public static function remembered_at( string $email ): int {
 		if ( $email === '' ) {
 			return 0;
@@ -202,7 +224,11 @@ final class OptOutMemory {
 		return self::dated( $email, $key, self::row( $key ) );
 	}
 
-	/** Whether an erasure left the address on the suppression list. */
+	/**
+	 * Whether an erasure left the address on the suppression list.
+	 *
+	 * @throws OptOutReadException When the table cannot be read (CON-529).
+	 */
 	public static function suppressed( string $email ): bool {
 		if ( $email === '' ) {
 			return false;
@@ -378,15 +404,20 @@ final class OptOutMemory {
 
 	/**
 	 * The address's row in the table; null before the table is ready, or
-	 * when it has none — or could not be read: only remembers() tells that
-	 * apart, the exporter's reads keep answering from what they find.
+	 * when it has none.
 	 *
 	 * @return array{opted_out_at: int, suppressed: bool}|null
+	 *
+	 * @throws OptOutReadException When the table cannot be read — never "no
+	 *                             row": the exporter reports it (CON-529).
 	 */
 	private static function row( string $key ): ?array {
 		$row = OptOutStore::ready() ? OptOutStore::row( $key ) : null;
+		if ( $row === false ) {
+			throw new OptOutReadException();
+		}
 
-		return is_array( $row ) ? $row : null;
+		return $row;
 	}
 
 	/**
@@ -455,7 +486,9 @@ final class OptOutMemory {
 		}
 	}
 
-	/** A keyed hash of the address, so neither option ever holds it in clear. */
+	/**
+	 * A keyed hash of the address, so neither option ever holds it in clear.
+	 */
 	private static function key( string $email ): string {
 		return md5( wp_hash( strtolower( trim( $email ) ) ) );
 	}

@@ -19,6 +19,7 @@ use Smaily\Connect\Smaily\BackfillJob;
 use Smaily\Connect\Smaily\CartSessionStore;
 use Smaily\Connect\Smaily\EventQueue;
 use Smaily\Connect\Smaily\OptOutMemory;
+use Smaily\Connect\Smaily\OptOutReadException;
 use Smaily\Connect\Smaily\PaymentReminderCheck;
 use Smaily\Connect\Smaily\RecEngine\ApiException;
 use Smaily\Connect\Smaily\RecEngine\Backfill\OrderBackfillJob;
@@ -31,6 +32,7 @@ use Smaily\Connect\Smaily\RecEngine\OrderFlusher;
 use Smaily\Connect\Smaily\RecEngine\PrivacyRequests;
 use Smaily\Connect\Smaily\RecEngine\StockAlertFlusher;
 use Smaily\Connect\Smaily\RecEngine\StockAlertRequests;
+use Smaily\Connect\Smaily\StockAlertGuests;
 
 /**
  * Registers a WP Privacy API exporter (Art 15) + eraser (Art 17) so the rec
@@ -100,6 +102,9 @@ class GdprHandler {
 	 */
 	public const ORDERS_PER_PAGE = 10;
 
+	/** The export's error code when the guests' back-in-stock requests could not be read (CON-515, CON-529). */
+	public const GUEST_STOCK_ALERTS_UNREADABLE = 'stock_alert_guests_read_failed';
+
 	/** The plugin's rec-specific order meta (read off an order, never the order itself). */
 	private const ORDER_META_KEYS = array(
 		'_smaily_rec_id',
@@ -142,6 +147,9 @@ class GdprHandler {
 	private PrivacyRequests $privacy_requests;
 	private StockAlertRequests $stock_alerts;
 
+	/** The guests' back-in-stock requests (CON-515); null: built once migration 017 made the table. */
+	private ?StockAlertGuests $guest_alerts;
+
 	/** @var callable(): Client */
 	private $client_factory;
 
@@ -149,8 +157,9 @@ class GdprHandler {
 	 * @param callable(): Client   $client_factory   The export's client.
 	 * @param PrivacyRequests|null    $privacy_requests The queued §9 deletion; null = one on $ingest_queue.
 	 * @param StockAlertRequests|null $stock_alerts     The store's copy of the back-in-stock requests (CON-360).
+	 * @param StockAlertGuests|null   $guest_alerts     The guests' back-in-stock requests (CON-515).
 	 */
-	public function __construct( RecEngineSettings $settings, callable $client_factory, CartSessionStore $cart_store, EventQueue $event_queue, IngestQueue $ingest_queue, ?PrivacyRequests $privacy_requests = null, ?StockAlertRequests $stock_alerts = null ) {
+	public function __construct( RecEngineSettings $settings, callable $client_factory, CartSessionStore $cart_store, EventQueue $event_queue, IngestQueue $ingest_queue, ?PrivacyRequests $privacy_requests = null, ?StockAlertRequests $stock_alerts = null, ?StockAlertGuests $guest_alerts = null ) {
 		$this->settings         = $settings;
 		$this->client_factory   = $client_factory;
 		$this->cart_store       = $cart_store;
@@ -158,6 +167,7 @@ class GdprHandler {
 		$this->ingest_queue     = $ingest_queue;
 		$this->privacy_requests = $privacy_requests ?? new PrivacyRequests( $ingest_queue, $settings, $client_factory );
 		$this->stock_alerts     = $stock_alerts ?? new StockAlertRequests();
+		$this->guest_alerts     = $guest_alerts;
 	}
 
 	public function register(): void {
@@ -226,14 +236,35 @@ class GdprHandler {
 	 * marker, the cart sessions, the Smaily queue rows, the discount codes
 	 * and the Smaily unsubscribe the store remembers (CON-520).
 	 *
-	 * @return array{data: array<int, array<string, mixed>>, done: bool}
+	 * When that unsubscribe, or a guest's back-in-stock requests (CON-515),
+	 * cannot be read, page 1 answers an error instead of an export without
+	 * it, before the engine call (CON-529): WordPress stops the export and
+	 * the admin runs it again.
+	 *
+	 * @return array{data: array<int, array<string, mixed>>, done: bool}|\WP_Error
 	 */
-	public function export( string $email, int $page = 1 ): array {
+	public function export( string $email, int $page = 1 ) {
 		$page      = max( 1, $page );
 		$order_ids = $this->order_ids_for( $email );
 		$items     = $this->order_export_items( $this->orders_on_page( $order_ids, $page ) );
 
 		if ( $page === 1 ) {
+			try {
+				$opt_out = $this->opt_out_export_items( $email );
+			} catch ( OptOutReadException $e ) {
+				return new \WP_Error(
+					OptOutReadException::REASON,
+					__( 'The store\'s record of an unsubscribe in Smaily could not be read. Run the export again later.', 'smaily-connect' )
+				);
+			}
+			$guest_alerts = $this->guest_stock_alert_export_items( $email );
+			if ( $guest_alerts === null ) {
+				return new \WP_Error(
+					self::GUEST_STOCK_ALERTS_UNREADABLE,
+					__( 'The store\'s back-in-stock requests could not be read. Run the export again later.', 'smaily-connect' )
+				);
+			}
+
 			$items = array_merge(
 				$this->engine_export_items( $email ),
 				$items,
@@ -242,7 +273,8 @@ class GdprHandler {
 				$this->event_queue_export_items( $email ),
 				$this->discount_code_export_items( $email ),
 				$this->stock_alert_export_items( $email ),
-				$this->opt_out_export_items( $email )
+				$guest_alerts,
+				$opt_out
 			);
 		}
 
@@ -264,7 +296,12 @@ class GdprHandler {
 	 * call, the identity marker, the cart sessions, both queues, the refused
 	 * list, the Smaily unsubscribe the store remembers (CON-520; its keyed
 	 * hash stays on the suppression list), the discount codes and the
-	 * messages.
+	 * messages. When that unsubscribe cannot be read, nothing of it changes
+	 * and page 1 reports it retained, with a message: a rerun of the
+	 * erasure removes it (CON-529). A guest's back-in-stock requests
+	 * (CON-515) are deleted by the address's keyed hash, with the same rule
+	 * when the delete fails; its waiting queue rows go with the Smaily
+	 * queue's.
 	 *
 	 * @return array{items_removed: bool, items_retained: bool, messages: array<int, string>, done: bool}
 	 */
@@ -302,6 +339,13 @@ class GdprHandler {
 		if ( $user_id > 0 && $this->stock_alerts->delete_for_user( $user_id ) > 0 ) {
 			$removed = true;
 		}
+		// A guest's back-in-stock requests (CON-515); a failed delete keeps
+		// them and says so — a rerun removes them (CON-529's rule).
+		$guests       = $this->guest_alerts();
+		$guest_alerts = $guests !== null ? $guests->delete_for_address( $email ) : 0;
+		if ( is_int( $guest_alerts ) && $guest_alerts > 0 ) {
+			$removed = true;
+		}
 		if ( $this->ingest_queue->delete_for_privacy_request( $email ) > 0 ) {
 			$removed = true;
 		}
@@ -312,8 +356,13 @@ class GdprHandler {
 		}
 		// What the store remembers of an unsubscribe or delete in Smaily
 		// (CON-520): only the keyed hash stays, on the suppression list.
-		if ( OptOutMemory::erase( $email, $user_id ) ) {
-			$removed = true;
+		$retained = false;
+		try {
+			if ( OptOutMemory::erase( $email, $user_id ) ) {
+				$removed = true;
+			}
+		} catch ( OptOutReadException $e ) {
+			$retained = true;
 		}
 		$codes = AutomationDiscount::erase_for_address( $email );
 		if ( $codes['deleted'] + $codes['anonymised'] > 0 ) {
@@ -329,13 +378,20 @@ class GdprHandler {
 			$messages[] = __( 'Campaign Intelligence gets the deletion request in the background. It is sent again until Campaign Intelligence accepts it.', 'smaily-connect' );
 		}
 
+		if ( $retained ) {
+			$messages[] = __( 'The store\'s record of an unsubscribe in Smaily could not be read, so it was not erased. Run the erasure again later.', 'smaily-connect' );
+		}
+		if ( $guest_alerts === false ) {
+			$messages[] = __( 'The store\'s back-in-stock requests could not be erased. Run the erasure again later.', 'smaily-connect' );
+		}
+
 		// The plugin has no call that deletes a Smaily contact (PRO-3995).
 		$messages[] = __( 'This request does not remove the contact from your Smaily account. Remove it in Smaily too if needed.', 'smaily-connect' );
 
 		return array(
 			'items_removed'  => $removed,
-			// Nothing personal is kept back: the rows that stay are anonymised.
-			'items_retained' => false,
+			// Nothing else personal is kept back: the rows that stay are anonymised.
+			'items_retained' => $retained || $guest_alerts === false,
 			'messages'       => $messages,
 			'done'           => self::is_last_page( $order_ids, $page ),
 		);
@@ -532,18 +588,53 @@ class GdprHandler {
 			return array();
 		}
 
+		return $this->request_rows_items( $this->stock_alerts->all_for_user( $user_id ), 'stock-alert-' );
+	}
+
+	/**
+	 * A guest's back-in-stock requests on a store without Campaign
+	 * Intelligence (CON-515): the product, when it was asked, its state and
+	 * when it closed — the address is the request's key. Times are UTC.
+	 * Null when the table could not be read (CON-529's rule).
+	 *
+	 * @return array<int, array<string, mixed>>|null
+	 */
+	private function guest_stock_alert_export_items( string $email ): ?array {
+		$guests = $this->guest_alerts();
+		$rows   = $guests !== null ? $guests->all_for_address( $email ) : array();
+		if ( $rows === false ) {
+			return null;
+		}
+
+		return $this->request_rows_items( $rows, 'stock-alert-guest-' );
+	}
+
+	/**
+	 * One export item per back-in-stock request row: every column but the
+	 * row id that holds a value.
+	 *
+	 * @param array<int, array<string, mixed>> $rows
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function request_rows_items( array $rows, string $id_prefix ): array {
 		$items = array();
-		foreach ( $this->stock_alerts->all_for_user( $user_id ) as $row ) {
+		foreach ( $rows as $row ) {
 			$pairs = array();
 			foreach ( $row as $column => $value ) {
 				if ( $column !== 'id' && $value !== null && $value !== '' ) {
 					$pairs[ $column ] = $value;
 				}
 			}
-			$items[] = $this->group_item( 'Back-in-stock request', 'stock-alert-' . $row['id'], $pairs );
+			$items[] = $this->group_item( 'Back-in-stock request', $id_prefix . $row['id'], $pairs );
 		}
 
 		return $items;
+	}
+
+	/** The guests' requests; null before migration 017 made the table. */
+	private function guest_alerts(): ?StockAlertGuests {
+		return $this->guest_alerts ??= StockAlertGuests::when_ready();
 	}
 
 	/**

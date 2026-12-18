@@ -11,6 +11,8 @@ namespace Smaily\Connect\Smaily\RecEngine;
 
 defined( 'ABSPATH' ) || exit;
 
+use Smaily\Connect\Smaily\AbstractStockAlertTable;
+
 // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- Custom plugin table: the interpolated name is $wpdb->prefix + a class constant; every value goes through $wpdb->prepare(). Object-cache is N/A for a write-through record.
 
 /**
@@ -19,26 +21,18 @@ defined( 'ABSPATH' ) || exit;
  * the engine lists no requests, so the store keeps its own copy to show
  * "You will be notified" on the product page and the open requests in
  * My Account, and to cancel them. It is personal data: GdprHandler exports
- * and erases it, and prune() follows the engine's retention.
+ * and erases it, and prune() follows the engine's retention. The restock
+ * close and the retention are AbstractStockAlertTable's.
  *
  * Only logged-in requests are stored here; a guest's request never is.
  *
  * Not final: unit tests double it.
  */
-class StockAlertRequests {
+class StockAlertRequests extends AbstractStockAlertTable {
 
 	public const TABLE_SUFFIX = 'smly_rec_stock_alert';
 
-	public const STATE_OPEN      = 'open';
 	public const STATE_CANCELLED = 'cancelled';
-	public const STATE_EXPIRED   = 'expired';
-	public const STATE_RESTOCKED = 'restocked';
-
-	/** Contract §6c Retention: an open request closes 90 days after requested_at. */
-	public const OPEN_DAYS = 90;
-
-	/** Contract §6c Retention: a closed request is deleted 30 days after it closed. */
-	public const CLOSED_DAYS = 30;
 
 	/**
 	 * Store (or reopen) the user's request for a product.
@@ -108,29 +102,62 @@ class StockAlertRequests {
 	}
 
 	/**
-	 * Close every open request for the product as restocked (CON-516): it
-	 * can be ordered again, so the engine has sent or will send its one
-	 * email and the request is no longer open. Nothing is sent. Returns the
-	 * rows closed.
+	 * The open requests for the product, oldest first, at most $limit
+	 * (CON-515: the store's own back-in-stock email, one per request, a
+	 * pass at a time).
 	 *
-	 * @param string $closed_at UTC 'Y-m-d H:i:s'.
+	 * @return array<int, array{id: string, user_id: string, product_id: string, requested_at: string}>
 	 */
-	public function close_restocked( int $product_id, string $closed_at ): int {
+	public function open_for_product( int $product_id, int $limit ): array {
 		global $wpdb;
+		$table = $this->table();
 
-		return (int) $wpdb->update(
-			$this->table(),
-			array(
-				'state'     => self::STATE_RESTOCKED,
-				'closed_at' => $closed_at,
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, user_id, product_id, requested_at FROM {$table} WHERE product_id = %d AND state = %s ORDER BY id LIMIT %d",
+				$product_id,
+				self::STATE_OPEN,
+				$limit
 			),
-			array(
-				'product_id' => $product_id,
-				'state'      => self::STATE_OPEN,
-			),
-			array( '%s', '%s' ),
-			array( '%d', '%s' )
+			ARRAY_A
 		);
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/**
+	 * Open requests made before a time, in id order from after an id, at
+	 * most $limit — the requests the store's own email held when the store
+	 * connected Campaign Intelligence, handed to the engine once, a pass at
+	 * a time (CON-515, StockAlertHandOver).
+	 *
+	 * @param string $before   UTC 'Y-m-d H:i:s'.
+	 * @param int    $after_id Only rows with a higher id (the last pass's last row).
+	 *
+	 * @return array<int, array{id: string, user_id: string, product_id: string, requested_at: string, marketing_consent: string}>
+	 */
+	public function open_before( string $before, int $after_id, int $limit ): array {
+		global $wpdb;
+		$table = $this->table();
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT id, user_id, product_id, requested_at, marketing_consent FROM {$table} WHERE state = %s AND requested_at < %s AND id > %d ORDER BY id LIMIT %d",
+				self::STATE_OPEN,
+				$before,
+				$after_id,
+				$limit
+			),
+			ARRAY_A
+		);
+
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/** Delete one row — a request whose email Smaily's consent refused (CON-515). */
+	public function delete( int $id ): void {
+		global $wpdb;
+		$wpdb->delete( $this->table(), array( 'id' => $id ), array( '%d' ) );
 	}
 
 	/**
@@ -201,37 +228,7 @@ class StockAlertRequests {
 		return (int) $wpdb->delete( $this->table(), array( 'user_id' => $user_id ), array( '%d' ) );
 	}
 
-	/**
-	 * The engine's retention (§6c): expire open rows OPEN_DAYS after the
-	 * request, delete closed rows CLOSED_DAYS after they closed. Returns the
-	 * rows deleted.
-	 */
-	public function prune( int $now ): int {
-		global $wpdb;
-		$table = $this->table();
-		$at    = gmdate( 'Y-m-d H:i:s', $now );
-
-		$wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$table} SET state = %s, closed_at = %s WHERE state = %s AND requested_at < %s",
-				self::STATE_EXPIRED,
-				$at,
-				self::STATE_OPEN,
-				gmdate( 'Y-m-d H:i:s', $now - self::OPEN_DAYS * DAY_IN_SECONDS )
-			)
-		);
-
-		return (int) $wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$table} WHERE state <> %s AND closed_at < %s",
-				self::STATE_OPEN,
-				gmdate( 'Y-m-d H:i:s', $now - self::CLOSED_DAYS * DAY_IN_SECONDS )
-			)
-		);
-	}
-
-	private function table(): string {
-		global $wpdb;
-		return $wpdb->prefix . self::TABLE_SUFFIX;
+	protected function table_suffix(): string {
+		return self::TABLE_SUFFIX;
 	}
 }

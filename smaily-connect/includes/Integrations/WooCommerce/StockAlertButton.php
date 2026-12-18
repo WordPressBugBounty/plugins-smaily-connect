@@ -12,6 +12,7 @@ namespace Smaily\Connect\Integrations\WooCommerce;
 defined( 'ABSPATH' ) || exit;
 
 use Smaily\Connect\Constants;
+use Smaily\Connect\Multilingual\DetectorFactory;
 use Smaily\Connect\REST\StockAlertEndpoint;
 use Smaily\Connect\Smaily\RecEngine\StockAlerts;
 
@@ -197,7 +198,7 @@ class StockAlertButton {
 		$settings[] = array(
 			'title' => __( '"Notify me when it\'s back" (Smaily)', 'smaily-connect' ),
 			'type'  => 'title',
-			'desc'  => __( 'The texts of the button Smaily Connect shows on an out-of-stock product. Leave a field empty for the default text in the shop\'s language. Switch the button on in Smaily Connect → Settings → Campaign Intelligence.', 'smaily-connect' ),
+			'desc'  => __( 'The texts of the button Smaily Connect shows on an out-of-stock product. Leave a field empty for the default text in the shop\'s language. Switch the button on in Smaily Connect → Settings → WooCommerce, on the back-in-stock card.', 'smaily-connect' ),
 			'id'    => 'smaily_connect_stock_alert_texts',
 		);
 		foreach ( $labels as $key => $label ) {
@@ -255,7 +256,10 @@ class StockAlertButton {
 
 	/**
 	 * Enqueue `sc-stock-alert.js` once, with its one config object: the
-	 * store's route. False when the bundle isn't built.
+	 * store's route and the page's storefront language, which a guest's
+	 * request carries to the store's own email (CON-515; '' on a
+	 * single-language store — the same for every visitor of the page).
+	 * False when the bundle isn't built.
 	 */
 	private function enqueue_script(): bool {
 		if ( wp_script_is( self::HANDLE, 'enqueued' ) ) {
@@ -276,7 +280,12 @@ class StockAlertButton {
 		);
 		wp_add_inline_script(
 			self::HANDLE,
-			'window.smailyConnectStockAlert = ' . wp_json_encode( array( 'url' => esc_url_raw( rest_url( Constants::REST_NAMESPACE . StockAlertEndpoint::ROUTE ) ) ) ) . ';',
+			'window.smailyConnectStockAlert = ' . wp_json_encode(
+				array(
+					'url'      => esc_url_raw( rest_url( Constants::REST_NAMESPACE . StockAlertEndpoint::ROUTE ) ),
+					'language' => DetectorFactory::storefront_language(),
+				)
+			) . ';',
 			'before'
 		);
 

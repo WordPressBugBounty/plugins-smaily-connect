@@ -18,6 +18,8 @@ use Smaily\Connect\Smaily\RecEngine\Backfill\ImportRows;
 use Smaily\Connect\Smaily\RecEngine\IngestQueue;
 use Smaily\Connect\Smaily\RecEngine\StockAlertFlusher;
 use Smaily\Connect\Smaily\RecEngine\StockAlertRequests;
+use Smaily\Connect\Smaily\StockAlertEmail;
+use Smaily\Connect\Smaily\StockAlertGuests;
 use Smaily\Connect\Support\DebugLog;
 
 /**
@@ -39,7 +41,8 @@ use Smaily\Connect\Support\DebugLog;
  * the address the guest typed, and it goes after a day in ANY status —
  * a row that has waited that long is one that could not be sent (the store
  * disconnected or refused, the plugin deactivated), and contract §6c rule 8
- * keeps the address only until the engine has answered.
+ * keeps the address only until the engine has answered. The store's own
+ * guest request in the Smaily queue (CON-515) goes the same way.
  *
  * Deletes run in LIMIT-ed batches of BATCH_SIZE rows, so no statement holds
  * the table locked for long, with a short pause between batches. A run keeps
@@ -53,7 +56,10 @@ use Smaily\Connect\Support\DebugLog;
  * The same tick also prunes the plugin's OWN finished Action Scheduler rows
  * (PRO-2438) — see `prune_scheduler_history()` — and deletes the discount
  * codes the automations made that were never used, 30 days after they
- * expired (CON-199, AutomationDiscount::delete_expired_unused()).
+ * expired (CON-199, AutomationDiscount::delete_expired_unused()), and
+ * follows the retention of the back-in-stock requests: the signed-in
+ * shoppers' copy (CON-360) and the guests' requests (CON-515), each once
+ * its migration has made the table.
  */
 class QueueJanitor {
 
@@ -147,6 +153,7 @@ class QueueJanitor {
 		if ( Migrator::schema_ready() ) {
 			( new StockAlertRequests() )->prune( time() );
 		}
+		StockAlertGuests::when_ready()?->prune( time() );
 
 		if ( $this->rows_left ) {
 			$this->schedule_follow_up();
@@ -420,17 +427,16 @@ class QueueJanitor {
 		$table   = $wpdb->prefix . $table_suffix;
 		$deleted = 0;
 
+		$is_ingest = IngestQueue::TABLE_SUFFIX === $table_suffix;
+
 		// [ status ('' = any), days, extra condition, its values, log label ].
 		$rules = array(
+			array( '', self::GUEST_STOCK_ALERT_RETENTION_DAYS, ' AND event_type = %s', array( $is_ingest ? StockAlertFlusher::EVENT_GUEST_REQUEST : StockAlertEmail::EVENT_GUEST_REQUEST ), 'guest_request' ),
 			array( EventQueue::STATUS_SENT, $this->sent_retention_days(), '', array(), EventQueue::STATUS_SENT ),
 			array( EventQueue::STATUS_FAILED, $this->failed_retention_days(), '', array(), EventQueue::STATUS_FAILED ),
 		);
-		if ( IngestQueue::TABLE_SUFFIX === $table_suffix ) {
-			array_unshift(
-				$rules,
-				array( '', self::GUEST_STOCK_ALERT_RETENTION_DAYS, ' AND event_type = %s', array( StockAlertFlusher::EVENT_GUEST_REQUEST ), 'guest_request' ),
-				array( EventQueue::STATUS_SENT, $this->import_sent_retention_days(), ' AND ( payload LIKE %s OR payload LIKE %s )', $this->import_payload_patterns(), 'sent_import' )
-			);
+		if ( $is_ingest ) {
+			array_splice( $rules, 1, 0, array( array( EventQueue::STATUS_SENT, $this->import_sent_retention_days(), ' AND ( payload LIKE %s OR payload LIKE %s )', $this->import_payload_patterns(), 'sent_import' ) ) );
 		}
 
 		foreach ( $rules as list( $status, $days, $only, $only_values, $label ) ) {
